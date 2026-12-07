@@ -3,7 +3,7 @@ use i18n::{tr, trf};
 mod shared;
 mod window_control;
 mod skin;
-use maprisma_kit::{AppInfo, corners, look, shot, window_size};
+use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size};
 use shared::script_path;
 use skin::{SKIN_KEY, SKINS, normalize_skin, skin_label, skin_style};
 // Bluetooth Monitor for COSMIC: batteries and connections of wireless mice,
@@ -50,6 +50,71 @@ const WINDOW_APP_ID: &str = "io.github.ubruckhaus.CosmicMaprismaBluetoothMonitor
 static NOTE_ID: LazyLock<cosmic::widget::Id> = LazyLock::new(cosmic::widget::Id::unique);
 // F12 pictures go to ~/Pictures/<this>/ (the app's name, the same in every language).
 const SHOT_APP: AppInfo = AppInfo::new(APP_ID, "Maprisma Bluetooth Monitor");
+const UPDATE_APP_WINDOW: update::UpdateApp = update::UpdateApp::new(
+    "bluetooth",
+    Some("maprisma/bluetooth-monitor"),
+    "Maprisma-Bluetooth-Monitor",
+    env!("CARGO_PKG_VERSION"),
+)
+.with_catalog_id("bluetooth")
+.with_tray(false);
+const UPDATE_APP_APPLET: update::UpdateApp = update::UpdateApp::new(
+    "bluetooth",
+    Some("maprisma/bluetooth-monitor"),
+    "Maprisma-Bluetooth-Monitor",
+    env!("CARGO_PKG_VERSION"),
+)
+.with_catalog_id("bluetooth")
+.with_tray(true);
+
+fn update_app_for(window_mode: bool) -> &'static update::UpdateApp {
+    if window_mode {
+        &UPDATE_APP_WINDOW
+    } else {
+        &UPDATE_APP_APPLET
+    }
+}
+
+struct UpdateState {
+    status: update::Status,
+    prefs: update::Prefs,
+    labels: update_ui::UpdateLabels,
+    menu_open: bool,
+    busy: bool,
+    progress: Option<update::Progress>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            status: update::Status {
+                current: env!("CARGO_PKG_VERSION").into(),
+                latest: None,
+                skipped: None,
+                compat: update::Compat::default(),
+                mode: update::InstallMode::Unknown,
+                checked_at: None,
+                action: update::Action::None,
+                error: None,
+            },
+            prefs: update::Prefs::default(),
+            labels: update_ui::UpdateLabels::default(),
+            menu_open: false,
+            busy: false,
+            progress: None,
+        }
+    }
+}
+
+impl UpdateState {
+    fn load(app: &update::UpdateApp) -> Self {
+        Self {
+            status: update::load_status(app),
+            prefs: update::prefs(app),
+            ..Default::default()
+        }
+    }
+}
 static AUTOSIZE_ID: LazyLock<Id> = LazyLock::new(|| Id::new("bluetooth-monitor-autosize"));
 
 const RESTART_DELAY: Duration = Duration::from_secs(5); // before a helper that exited starts again
@@ -670,6 +735,7 @@ struct Monitor<const WINDOW_MODE: bool = false> {
     shot: shot::Phase,
     capturing: bool,
     resize: window_size::Debounce,
+    update: UpdateState,
 }
 
 /// What Esc does (layout rule 5a): the innermost open thing first, then the window or popup.
@@ -746,6 +812,11 @@ enum Message {
     SetShotKey(bool),
     Corners(String),
     Skin(String),
+    Update(Box<update_ui::UpdateMsg>),
+}
+
+fn update_msg(msg: update_ui::UpdateMsg) -> Message {
+    Message::Update(Box::new(msg))
 }
 
 // Runs `work` on its own thread (saving must not hold up the popup) and answers with `done`.
@@ -874,9 +945,14 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
         }
     }
 
+    fn update_app(&self) -> &'static update::UpdateApp {
+        update_app_for(self.window_mode)
+    }
+
     fn set_page(&mut self, page: Page) -> Task<Message> {
         self.page = page;
         self.open_list = None;
+        self.update.menu_open = false;
         self.confirm_forget.clear();
         if page == Page::Bluetooth {
             return Task::perform(read_bluez(), |state| cosmic::Action::App(Message::Bluez(state)));
@@ -961,6 +1037,14 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
                 head = head.push(eye.on_press(Message::ToggleShowHidden));
             }
             // Settings at the header's right end, as in Maprisma Launcher.
+            if let Some(badge) = update_ui::header_button(
+                &self.update.status,
+                self.update.menu_open,
+                &self.update.labels,
+                update_msg,
+            ) {
+                head = head.push(badge);
+            }
             head = head.push(cosmic::widget::tooltip(
                 button::icon(icon::from_name("emblem-system-symbolic").symbolic(true)).on_press(Message::Page(Page::Settings)),
                 text::body(tr("Settings")),
@@ -1446,6 +1530,14 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
             }).collect();
             page = page.push(column(entries));
         }
+        page = page.push(divider::horizontal::default());
+        page = page.push(update_ui::settings_section(
+            &self.update.status,
+            &self.update.prefs,
+            self.update.busy,
+            &self.update.labels,
+            update_msg,
+        ));
         page.into()
     }
 
@@ -1589,7 +1681,14 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
     fn init(core: Core, window_mode: bool) -> (Self, Task<Message>) {
         let mut core = core;
         look::solid(&mut core);
-        let mut app = Self { core, window_mode, settings: Settings::load(), ..Default::default() };
+        let update_app = update_app_for(window_mode);
+        let mut app = Self {
+            core,
+            window_mode,
+            settings: Settings::load(),
+            update: UpdateState::load(update_app),
+            ..Default::default()
+        };
         // Debug builds only: start on the settings page (for off-screen screenshots).
         if cfg!(debug_assertions) && std::env::var("MAPRISMA_SHOT_PAGE").as_deref() == Ok("settings") {
             app.page = Page::Settings;
@@ -1601,16 +1700,21 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
         }
         i18n::set_language(&app.settings.language);
         corners::set_current(&app.settings.corners);
-        let task = if window_mode {
+        let mut tasks = vec![Task::perform(
+            update_ui::check_if_due(update_app, false),
+            |status| match status {
+                Some(st) => cosmic::Action::App(update_msg(update_ui::UpdateMsg::CheckFinished(st))),
+                None => cosmic::Action::None,
+            },
+        )];
+        if window_mode {
             use cosmic::ApplicationExt;
             app.set_header_title(tr("Maprisma Bluetooth Monitor").into());
             // The desktop's theme for the whole window (title bar too), see look.rs.
-            Task::batch([
-                app.set_window_title(tr("Maprisma Bluetooth Monitor").into(), app.core.main_window_id().unwrap()),
-                app.apply_window_theme(),
-            ])
-        } else { Task::none() };
-        (app, task)
+            tasks.push(app.set_window_title(tr("Maprisma Bluetooth Monitor").into(), app.core.main_window_id().unwrap()));
+            tasks.push(app.apply_window_theme());
+        }
+        (app, Task::batch(tasks))
     }
 
     /// COSMIC's colours or light/dark mode changed: a window with its own corners (a custom
@@ -1796,11 +1900,15 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
             Message::NoteDone => return self.finish_note(true),
             Message::Escape(id) => {
                 let shown = if self.window_mode { self.core.main_window_id() == Some(id) } else { self.popup == Some(id) };
-                let menus = self.page == Page::Settings && self.open_list.is_some();
+                let menus = (self.page == Page::Settings && self.open_list.is_some())
+                    || (self.page == Page::Main && self.update.menu_open);
                 match esc_step(shown, self.shot.open(), !self.confirm_forget.is_empty(), menus, self.page != Page::Main) {
                     EscStep::Note => return self.finish_note(false),
                     EscStep::Confirm => self.confirm_forget.clear(),
-                    EscStep::Menus => self.open_list = None,
+                    EscStep::Menus => {
+                        self.open_list = None;
+                        self.update.menu_open = false;
+                    }
                     EscStep::Back => return self.set_page(Page::Main),
                     // Like the window's own close (the tray keeps running); the popup like a click on the icon.
                     EscStep::Close if self.window_mode => return self.update(Message::CloseRequested(id)),
@@ -1975,6 +2083,114 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
                     spawn(vec!["bash".into(), script.display().to_string(), if on { "on" } else { "off" }.into()]);
                 }
             }
+            Message::Update(msg) => match *msg {
+                update_ui::UpdateMsg::ToggleMenu => {
+                    self.update.menu_open = !self.update.menu_open;
+                }
+                update_ui::UpdateMsg::Check => {
+                    if !self.update.busy {
+                        self.update.busy = true;
+                        self.update.progress = Some(update::Progress::Checking);
+                        let app = self.update_app();
+                        return Task::perform(update_ui::check_if_due(app, true), move |status| {
+                            cosmic::Action::App(update_msg(
+                                update_ui::UpdateMsg::CheckFinished(
+                                    status.unwrap_or_else(|| update::load_status(app)),
+                                ),
+                            ))
+                        });
+                    }
+                }
+                update_ui::UpdateMsg::UpdateNow => {
+                    if !self.update.busy {
+                        self.update.busy = true;
+                        self.update.menu_open = false;
+                        self.update.progress = Some(update::Progress::Checking);
+                        let app = self.update_app();
+                        return update_ui::run_update_task(app, |m| {
+                            cosmic::Action::App(update_msg(m))
+                        });
+                    }
+                }
+                update_ui::UpdateMsg::UpdateViaSettings => {
+                    self.update.menu_open = false;
+                    if let Err(err) = update::launch_settings_update(self.update_app().id) {
+                        self.update.progress = Some(update::Progress::Failed(err.to_string()));
+                    }
+                }
+                update_ui::UpdateMsg::OpenReleaseNotes => {
+                    let url = self
+                        .update
+                        .status
+                        .latest
+                        .as_ref()
+                        .map(|r| r.release_url.clone())
+                        .or_else(|| {
+                            self.update_app()
+                                .validated_repo()
+                                .map(|repo| format!("https://github.com/{repo}/releases"))
+                        });
+                    if let Some(url) = url
+                        && let Err(err) = update::open_url(&url)
+                    {
+                        self.update.progress = Some(update::Progress::Failed(err.to_string()));
+                    }
+                }
+                update_ui::UpdateMsg::OpenSettings => {
+                    return self.set_page(Page::Settings);
+                }
+                update_ui::UpdateMsg::SetSchedule(schedule) => {
+                    self.update.prefs.schedule = schedule;
+                    if let Err(err) = update::set_prefs(self.update_app(), self.update.prefs) {
+                        self.update.progress = Some(update::Progress::Failed(err.to_string()));
+                    }
+                }
+                update_ui::UpdateMsg::SetCompat(compat) => {
+                    self.update.prefs.compat = compat;
+                    if let Err(err) = update::set_prefs(self.update_app(), self.update.prefs) {
+                        self.update.progress = Some(update::Progress::Failed(err.to_string()));
+                    } else {
+                        self.update.status = update::load_status(self.update_app());
+                    }
+                }
+                update_ui::UpdateMsg::CheckFinished(status) => {
+                    self.update.busy = false;
+                    if matches!(self.update.progress, Some(update::Progress::Checking)) {
+                        self.update.progress = None;
+                    }
+                    self.update.status = status;
+                }
+                update_ui::UpdateMsg::Progress(progress) => {
+                    self.update.progress = Some(progress);
+                }
+                update_ui::UpdateMsg::UpdateFinished(result) => {
+                    self.update.busy = false;
+                    match result {
+                        Ok(restart) => {
+                            self.update.progress = Some(update::Progress::Restarting);
+                            match update::relaunch(&restart) {
+                                Ok(()) => {
+                                    if self.window_mode {
+                                        self.save_size(true);
+                                    }
+                                    return cosmic::iced::exit();
+                                }
+                                Err(err) => {
+                                    self.update.progress =
+                                        Some(update::Progress::Failed(err.to_string()));
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            self.update.progress = Some(update::Progress::Failed(reason));
+                        }
+                    }
+                }
+                update_ui::UpdateMsg::DismissError => {
+                    self.update.progress = None;
+                    self.update.status.error = None;
+                }
+            },
         }
         Task::none()
     }
@@ -2049,6 +2265,7 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
 
     // A capture still on its way is dropped with its popup; a typed note is kept (saved).
     fn popup_closed(&mut self) -> Task<Message> {
+        self.update.menu_open = false;
         if std::mem::take(&mut self.capturing) && self.shot == shot::Phase::Busy {
             self.shot = shot::Phase::Idle;
         }
@@ -2083,7 +2300,23 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
             Page::Settings => self.settings_page(),
             Page::Bluetooth => self.bluetooth_page(),
         };
-        let inner = column![self.header(), divider::horizontal::default(), body].spacing(12);
+        let mut inner = column![self.header(), divider::horizontal::default()].spacing(12);
+        if self.page == Page::Main && self.update.menu_open {
+            inner = inner.push(update_ui::header_menu(
+                &self.update.status,
+                self.update.busy,
+                &self.update.labels,
+                update_msg,
+            ));
+        }
+        if let Some(ref progress) = self.update.progress {
+            inner = inner.push(update_ui::progress_view(
+                progress,
+                &self.update.labels,
+                update_msg,
+            ));
+        }
+        inner = inner.push(body);
         let details = scrollable(container(inner).width(Length::Fill).padding([12, 16])).height(if self.window_mode { Length::Fill } else { Length::Shrink });
         let mut content = column![container(details).max_height(if self.window_mode { f32::INFINITY } else { POPUP_MAX_HEIGHT })].width(if self.window_mode { Length::Fill } else { Length::Fixed(POPUP_WIDTH) });
         if self.page == Page::Main {
