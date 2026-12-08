@@ -48,11 +48,15 @@ pub fn menu() -> Item {
     root.children.push(language);
     root
 }
-pub fn settings() -> serde_json::Value {
+pub fn settings_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
-    base.and_then(|p| std::fs::read(p.join("maprisma-bluetooth-monitor/settings.json")).ok())
+    base.map(|p| p.join("maprisma-bluetooth-monitor/settings.json"))
+}
+pub fn settings() -> serde_json::Value {
+    settings_path()
+        .and_then(|p| std::fs::read(p).ok())
         .and_then(|s| serde_json::from_slice(&s).ok())
         .unwrap_or_default()
 }

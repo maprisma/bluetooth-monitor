@@ -1,5 +1,6 @@
 #[path = "../i18n.rs"]
 mod i18n;
+mod watch;
 use i18n::tr;
 mod model;
 use maprisma_kit::present;
@@ -312,10 +313,10 @@ async fn open_window(connection: &Connection, toggle: bool) {
     let exe = std::env::current_exe()
         .unwrap()
         .with_file_name("maprisma-bluetooth-monitor");
-    if let Ok(mut child) = std::process::Command::new(exe).arg("--window").spawn() {
+    if let Ok(mut child) = tokio::process::Command::new(exe).arg("--window").spawn() {
         STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
-        std::thread::spawn(move || {
-            let _ = child.wait();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
             STARTED.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
@@ -391,59 +392,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Ok(());
     }
-    // Checking the unique owner also handles Plasma starting after us and watcher restarts.
-    let watcher_connection = connection.clone();
-    tokio::spawn(async move {
-        let mut registered = String::new();
-        loop {
-            let dbus = zbus::fdo::DBusProxy::new(&watcher_connection).await;
-            let owner = match dbus {
-                Ok(p) => p
-                    .get_name_owner("org.kde.StatusNotifierWatcher".try_into().unwrap())
-                    .await
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            };
-            if owner.is_empty() {
-                registered.clear();
-            } else if owner != registered {
-                if let Ok(proxy) = zbus::Proxy::new(
-                    &watcher_connection,
-                    owner.as_str(),
-                    "/StatusNotifierWatcher",
-                    "org.kde.StatusNotifierWatcher",
-                )
-                .await
-                {
-                    if proxy
-                        .call::<_, _, ()>(
-                            "RegisterStatusNotifierItem",
-                            &("io.github.ubruckhaus.CosmicMaprismaBluetoothMonitor.Tray",),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        registered = owner;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+    // Registers now and again whenever a StatusNotifierWatcher appears (Plasma starting after
+    // us, panel or shell restarts), driven by NameOwnerChanged instead of polling.
+    tokio::spawn(watch::keep_registered(connection.clone(), "io.github.ubruckhaus.CosmicMaprismaBluetoothMonitor.Tray"));
     let (status_tx, mut status_rx) = mpsc::unbounded_channel();
     let helper = tokio::spawn(snapshots(status_tx));
     let mut latest = serde_json::Value::Null;
+    // The settings file (language, hidden devices) is read again only after it changed:
+    // a stat every second instead of a read and parse.
+    let mut settings = model::settings();
+    let mut stamp = watch::FileStamp::new(model::settings_path().unwrap_or_default());
     let mut language_tick = tokio::time::interval(Duration::from_secs(1));
-    let mut language = model::settings()["language"].as_str().unwrap_or("auto").to_string();
+    language_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut language = settings["language"].as_str().unwrap_or("auto").to_string();
     loop {
         tokio::select! {
             _ = language_tick.tick() => {
-                let current = model::settings()["language"].as_str().unwrap_or("auto").to_string();
+                if !stamp.changed() {
+                    continue;
+                }
+                settings = model::settings();
+                let current = settings["language"].as_str().unwrap_or("auto").to_string();
                 if current != language {
                     language = current; i18n::set_language(&language);
-                    let mut s = state.lock().await; s.menu = model::menu(); s.tooltip = model::tooltip(&latest, &model::settings()); s.revision += 1;
+                    let mut s = state.lock().await; s.menu = model::menu(); s.tooltip = model::tooltip(&latest, &settings); s.revision += 1;
                     let revision = s.revision; drop(s);
                     Menu::layout_updated(&SignalEmitter::new(&connection, "/MenuBar")?, revision, 0).await?;
                     Tray::new_tool_tip(&SignalEmitter::new(&connection, "/StatusNotifierItem")?).await?;
@@ -451,7 +423,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some(snapshot) = status_rx.recv() => {
                 latest = snapshot;
-                let settings = model::settings();
                 let text = model::tooltip(&latest, &settings);
                 let icon = model::icon_for(&latest, &settings);
                 let mut s = state.lock().await;
@@ -472,8 +443,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let code = i18n::language_choices()[index].0.clone();
                     model::save_language(&code);
                     i18n::set_language(&code);
+                    settings = model::settings();
+                    language = code;
+                    stamp.changed(); // our own write: already applied
                     let mut s = state.lock().await;
-                    s.menu = model::menu(); s.tooltip = model::tooltip(&latest, &model::settings()); s.revision += 1;
+                    s.menu = model::menu(); s.tooltip = model::tooltip(&latest, &settings); s.revision += 1;
                     let revision = s.revision; drop(s);
                     Menu::layout_updated(&SignalEmitter::new(&connection, "/MenuBar")?, revision, 0).await?;
                     Tray::new_tool_tip(&SignalEmitter::new(&connection, "/StatusNotifierItem")?).await?;
