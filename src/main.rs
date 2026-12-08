@@ -635,8 +635,304 @@ async fn read_bluez() -> BtState {
     read_bluez_from(&om).await.unwrap_or_default()
 }
 
-/// Watches BlueZ over the system bus (`InterfacesAdded`, `InterfacesRemoved`, relevant
-/// `PropertiesChanged` signals), with a slow safety refresh as a backstop.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BluezSignal {
+    seq: u64,
+    owner_seq: u64,
+    owner_present: Option<bool>,
+    dirty_seq: u64,
+    closed: bool,
+}
+
+async fn watch_bluez_conn(
+    conn: zbus::Connection,
+    output: &mut mpsc::Sender<Message>,
+    safety_poll: Duration,
+    debounce_delay: Duration,
+) -> bool {
+    let Ok(bluez_name) = zbus::names::BusName::from_static_str("org.bluez") else {
+        return true;
+    };
+    let om = match zbus::fdo::ObjectManagerProxy::builder(&conn)
+        .destination("org.bluez")
+        .and_then(|b| b.path("/"))
+    {
+        Ok(builder) => match tokio::time::timeout(BLUEZ_TIMEOUT, builder.build()).await {
+            Ok(Ok(om)) => om,
+            _ => {
+                return output.send(Message::Bluez(BtState::default())).await.is_ok();
+            }
+        },
+        Err(_) => return true,
+    };
+    let dbus = match tokio::time::timeout(BLUEZ_TIMEOUT, zbus::fdo::DBusProxy::new(&conn)).await {
+        Ok(Ok(dbus)) => dbus,
+        _ => {
+            return output.send(Message::Bluez(BtState::default())).await.is_ok();
+        }
+    };
+    let owner_changed = tokio::time::timeout(
+        BLUEZ_TIMEOUT,
+        dbus.receive_name_owner_changed_with_args(&[(0, "org.bluez")]),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let added = tokio::time::timeout(BLUEZ_TIMEOUT, om.receive_interfaces_added())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let removed = tokio::time::timeout(BLUEZ_TIMEOUT, om.receive_interfaces_removed())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let props = match zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.bluez")
+        .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+        .and_then(|b| b.member("PropertiesChanged"))
+        .and_then(|b| b.path_namespace("/org/bluez"))
+        .ok()
+    {
+        Some(rule) => tokio::time::timeout(
+            BLUEZ_TIMEOUT,
+            zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(256)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok),
+        None => None,
+    };
+    let Some((owner_changed, added, removed, props)) = owner_changed
+        .zip(added)
+        .zip(removed)
+        .zip(props)
+        .map(|(((o, a), r), p)| (o, a, r, p))
+    else {
+        // Signal setup failed: fall back to a slow periodic refresh on the open connection.
+        let state = match tokio::time::timeout(BLUEZ_TIMEOUT, dbus.name_has_owner(bluez_name.clone())).await {
+            Ok(Ok(true)) => read_bluez_from(&om).await.unwrap_or_default(),
+            _ => BtState::default(),
+        };
+        if output.send(Message::Bluez(state)).await.is_err() {
+            return false;
+        }
+        tokio::time::sleep(safety_poll).await;
+        return true;
+    };
+
+    // Drain every signal stream in a dedicated task so a burst of scan signals
+    // (RSSI/ManufacturerData) can never fill a zbus stream queue and stall the
+    // connection's socket reader while GetManagedObjects or output.send awaits.
+    let (sig_tx, mut sig_rx) = tokio::sync::watch::channel(BluezSignal::default());
+    let _drainer = AbortOnDrop(tokio::spawn(async move {
+        let mut owner_changed = owner_changed;
+        let mut added = added;
+        let mut removed = removed;
+        let mut props = props;
+        loop {
+            tokio::select! {
+                sig = owner_changed.next() => match sig {
+                    None => {
+                        sig_tx.send_modify(|s| {
+                            s.seq += 1;
+                            s.closed = true;
+                        });
+                        break;
+                    }
+                    Some(sig) => {
+                        if let Ok(args) = sig.args()
+                            && args.name().as_str() == "org.bluez"
+                        {
+                            let present = args.new_owner().as_ref().is_some();
+                            sig_tx.send_modify(|s| {
+                                s.seq += 1;
+                                s.owner_seq = s.seq;
+                                s.owner_present = Some(present);
+                            });
+                        }
+                    }
+                },
+                sig = added.next() => match sig {
+                    None => {
+                        sig_tx.send_modify(|s| {
+                            s.seq += 1;
+                            s.closed = true;
+                        });
+                        break;
+                    }
+                    Some(_) => {
+                        sig_tx.send_modify(|s| {
+                            s.seq += 1;
+                            s.dirty_seq = s.seq;
+                        });
+                    }
+                },
+                sig = removed.next() => match sig {
+                    None => {
+                        sig_tx.send_modify(|s| {
+                            s.seq += 1;
+                            s.closed = true;
+                        });
+                        break;
+                    }
+                    Some(_) => {
+                        sig_tx.send_modify(|s| {
+                            s.seq += 1;
+                            s.dirty_seq = s.seq;
+                        });
+                    }
+                },
+                sig = props.next() => match sig {
+                    None => {
+                        sig_tx.send_modify(|s| {
+                            s.seq += 1;
+                            s.closed = true;
+                        });
+                        break;
+                    }
+                    Some(Ok(msg)) => {
+                        if relevant_bluez_props(&msg) {
+                            sig_tx.send_modify(|s| {
+                                s.seq += 1;
+                                s.dirty_seq = s.seq;
+                            });
+                        }
+                    }
+                    Some(Err(_)) => {}
+                },
+            }
+        }
+    }));
+
+    // Initial state (after subscriptions and drainer are active so no change is missed).
+    let mut bluez_running = match tokio::time::timeout(BLUEZ_TIMEOUT, dbus.name_has_owner(bluez_name.clone())).await {
+        Ok(Ok(has)) => has,
+        _ => {
+            return output.send(Message::Bluez(BtState::default())).await.is_ok();
+        }
+    };
+    let initial = if bluez_running {
+        read_bluez_from(&om).await.unwrap_or_default()
+    } else {
+        BtState::default()
+    };
+    if output.send(Message::Bluez(initial)).await.is_err() {
+        return false;
+    }
+
+    let mut last_owner_seq = 0u64;
+    let mut last_dirty_seq = 0u64;
+    let mut safety = Box::pin(tokio::time::sleep(safety_poll));
+    let mut debounce: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+
+    enum Action {
+        None,
+        Clear,
+        Refresh,
+        SafetyCheck,
+        Break,
+    }
+
+    loop {
+        let action = tokio::select! {
+            _ = &mut safety => Action::SafetyCheck,
+            _ = async {
+                if let Some(d) = debounce.as_mut() {
+                    d.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Action::Refresh,
+            res = sig_rx.changed() => {
+                if res.is_err() {
+                    Action::Break
+                } else {
+                    let sig = *sig_rx.borrow_and_update();
+                    if sig.closed {
+                        Action::Break
+                    } else if sig.owner_seq > last_owner_seq {
+                        last_owner_seq = sig.owner_seq;
+                        last_dirty_seq = sig.dirty_seq;
+                        debounce = None;
+                        if sig.owner_present == Some(true) {
+                            bluez_running = true;
+                            Action::Refresh
+                        } else {
+                            bluez_running = false;
+                            Action::Clear
+                        }
+                    } else if sig.dirty_seq > last_dirty_seq {
+                        last_dirty_seq = sig.dirty_seq;
+                        if bluez_running && debounce.is_none() {
+                            debounce = Some(Box::pin(tokio::time::sleep(debounce_delay)));
+                        }
+                        Action::None
+                    } else {
+                        Action::None
+                    }
+                }
+            }
+        };
+
+        match action {
+            Action::None => {}
+            Action::Break => return true,
+            Action::Clear => {
+                debounce = None;
+                safety.as_mut().reset(tokio::time::Instant::now() + safety_poll);
+                if output.send(Message::Bluez(BtState::default())).await.is_err() {
+                    return false;
+                }
+            }
+            Action::Refresh => {
+                debounce = None;
+                safety.as_mut().reset(tokio::time::Instant::now() + safety_poll);
+                let state = if bluez_running {
+                    read_bluez_from(&om).await.unwrap_or_default()
+                } else {
+                    BtState::default()
+                };
+                if output.send(Message::Bluez(state)).await.is_err() {
+                    return false;
+                }
+            }
+            Action::SafetyCheck => {
+                debounce = None;
+                safety.as_mut().reset(tokio::time::Instant::now() + safety_poll);
+                match tokio::time::timeout(BLUEZ_TIMEOUT, dbus.name_has_owner(bluez_name.clone())).await {
+                    Ok(Ok(true)) => {
+                        bluez_running = true;
+                        let state = read_bluez_from(&om).await.unwrap_or_default();
+                        if output.send(Message::Bluez(state)).await.is_err() {
+                            return false;
+                        }
+                    }
+                    Ok(Ok(false)) => {
+                        bluez_running = false;
+                        if output.send(Message::Bluez(BtState::default())).await.is_err() {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        return output.send(Message::Bluez(BtState::default())).await.is_ok();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Watches BlueZ over the system bus (`NameOwnerChanged`, `InterfacesAdded`, `InterfacesRemoved`,
+/// relevant `PropertiesChanged` signals), with a slow safety refresh as a backstop.
 async fn watch_bluez(output: &mut mpsc::Sender<Message>) {
     loop {
         let conn = match tokio::time::timeout(BLUEZ_TIMEOUT, zbus::Connection::system()).await {
@@ -649,106 +945,8 @@ async fn watch_bluez(output: &mut mpsc::Sender<Message>) {
                 continue;
             }
         };
-        let om = match zbus::fdo::ObjectManagerProxy::builder(&conn)
-            .destination("org.bluez")
-            .and_then(|b| b.path("/"))
-        {
-            Ok(builder) => match tokio::time::timeout(BLUEZ_TIMEOUT, builder.build()).await {
-                Ok(Ok(om)) => om,
-                _ => {
-                    if output.send(Message::Bluez(BtState::default())).await.is_err() {
-                        return;
-                    }
-                    tokio::time::sleep(RESTART_DELAY).await;
-                    continue;
-                }
-            },
-            Err(_) => {
-                tokio::time::sleep(RESTART_DELAY).await;
-                continue;
-            }
-        };
-        let added = om.receive_interfaces_added().await.ok();
-        let removed = om.receive_interfaces_removed().await.ok();
-        let props = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender("org.bluez")
-            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-            .and_then(|b| b.member("PropertiesChanged"))
-            .and_then(|b| b.path_namespace("/org/bluez"))
-            .ok()
-            .map(|rule| zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(64)));
-        let props = match props {
-            Some(fut) => fut.await.ok(),
-            None => None,
-        };
-        let Some((mut added, mut removed, mut props)) = added.zip(removed).zip(props).map(|((a, r), p)| (a, r, p)) else {
-            // Signal setup failed: fall back to a slow periodic refresh on the open connection.
-            let state = read_bluez_from(&om).await.unwrap_or_default();
-            if output.send(Message::Bluez(state)).await.is_err() {
-                return;
-            }
-            tokio::time::sleep(BLUEZ_SAFETY_POLL).await;
-            continue;
-        };
-        let state = read_bluez_from(&om).await.unwrap_or_default();
-        if output.send(Message::Bluez(state)).await.is_err() {
+        if !watch_bluez_conn(conn, output, BLUEZ_SAFETY_POLL, BLUEZ_DEBOUNCE).await {
             return;
-        }
-        let mut safety = Box::pin(tokio::time::sleep(BLUEZ_SAFETY_POLL));
-        let mut debounce: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-        loop {
-            let do_refresh = tokio::select! {
-                _ = &mut safety => true,
-                _ = async {
-                    if let Some(d) = debounce.as_mut() {
-                        d.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => true,
-                sig = added.next() => {
-                    if sig.is_none() { break; }
-                    if debounce.is_none() {
-                        debounce = Some(Box::pin(tokio::time::sleep(BLUEZ_DEBOUNCE)));
-                    }
-                    false
-                }
-                sig = removed.next() => {
-                    if sig.is_none() { break; }
-                    if debounce.is_none() {
-                        debounce = Some(Box::pin(tokio::time::sleep(BLUEZ_DEBOUNCE)));
-                    }
-                    false
-                }
-                sig = props.next() => match sig {
-                    None => break,
-                    Some(Ok(msg)) => {
-                        if relevant_bluez_props(&msg) && debounce.is_none() {
-                            debounce = Some(Box::pin(tokio::time::sleep(BLUEZ_DEBOUNCE)));
-                        }
-                        false
-                    }
-                    Some(Err(_)) => false,
-                },
-            };
-            if do_refresh {
-                debounce = None;
-                safety.as_mut().reset(tokio::time::Instant::now() + BLUEZ_SAFETY_POLL);
-                match read_bluez_from(&om).await {
-                    Some(state) => {
-                        if output.send(Message::Bluez(state)).await.is_err() {
-                            return;
-                        }
-                    }
-                    None => {
-                        if output.send(Message::Bluez(BtState::default())).await.is_err() {
-                            return;
-                        }
-                        break;
-                    }
-                }
-            }
         }
         tokio::time::sleep(RESTART_DELAY).await;
     }
@@ -2786,13 +2984,262 @@ mod tests {
 
     #[test]
     fn bluez_signal_filter_ignores_rssi_noise() {
-        assert!(!relevant_bluez_change("org.bluez.Device1", ["RSSI", "TxPower"].into_iter(), &[]));
+        assert!(!relevant_bluez_change("org.bluez.Device1", ["RSSI", "TxPower", "ManufacturerData"].into_iter(), &[]));
         assert!(!relevant_bluez_change("org.bluez.Adapter1", ["Discovering"].into_iter(), &[]));
         assert!(!relevant_bluez_change("org.bluez.MediaControl1", ["Connected"].into_iter(), &[]));
         assert!(relevant_bluez_change("org.bluez.Adapter1", ["Powered"].into_iter(), &[]));
         assert!(relevant_bluez_change("org.bluez.Device1", ["Connected"].into_iter(), &[]));
         assert!(relevant_bluez_change("org.bluez.Battery1", ["Percentage"].into_iter(), &[]));
         assert!(relevant_bluez_change("org.bluez.Battery1", std::iter::empty(), &["Percentage"]));
+    }
+
+    struct PrivateBus(std::process::Child);
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn private_bus() -> Option<(PrivateBus, String)> {
+        let mut daemon = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let stdout = daemon.stdout.take()?;
+        let bus = PrivateBus(daemon);
+        let mut address = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut address).ok()?;
+        Some((bus, address.trim().to_string()))
+    }
+
+    fn fake_bluez_objects(name: &str, connected: bool) -> zbus::fdo::ManagedObjects {
+        use zbus::names::OwnedInterfaceName;
+        use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as ZValue};
+        let mut objects: zbus::fdo::ManagedObjects = HashMap::new();
+        objects.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0").unwrap(),
+            HashMap::from([(
+                OwnedInterfaceName::try_from("org.bluez.Adapter1").unwrap(),
+                HashMap::from([("Powered".to_string(), OwnedValue::from(true))]),
+            )]),
+        );
+        objects.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA").unwrap(),
+            HashMap::from([(
+                OwnedInterfaceName::try_from("org.bluez.Device1").unwrap(),
+                HashMap::from([
+                    ("Address".to_string(), ZValue::from("AA:BB:CC:DD:EE:FF").try_to_owned().unwrap()),
+                    ("Alias".to_string(), ZValue::from(name).try_to_owned().unwrap()),
+                    ("Connected".to_string(), OwnedValue::from(connected)),
+                    ("Paired".to_string(), OwnedValue::from(true)),
+                ]),
+            )]),
+        );
+        objects
+    }
+
+    struct FakeBluez {
+        objects: std::sync::Arc<std::sync::Mutex<zbus::fdo::ManagedObjects>>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        delay: Duration,
+        in_call: Option<std::sync::Arc<tokio::sync::Notify>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+    impl FakeBluez {
+        async fn get_managed_objects(&self) -> zbus::fdo::ManagedObjects {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(notify) = &self.in_call {
+                notify.notify_waiters();
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.objects.lock().unwrap().clone()
+        }
+    }
+
+    async fn next_bt_state(rx: &mut mpsc::Receiver<Message>, timeout: Duration) -> Option<BtState> {
+        tokio::time::timeout(timeout, async {
+            while let Some(msg) = rx.next().await {
+                if let Message::Bluez(state) = msg {
+                    return Some(state);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// A flood of RSSI/ManufacturerData PropertiesChanged signals while GetManagedObjects is
+    /// in flight must not stall zbus's socket reader or trigger spurious refreshes; a relevant
+    /// property change must still trigger a refresh.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bluez_watch_survives_rssi_flood_and_ignores_noise() {
+        let Some((_bus, address)) = private_bus() else { return };
+        let objects = std::sync::Arc::new(std::sync::Mutex::new(fake_bluez_objects("Headset", true)));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_call = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .serve_at(
+                "/",
+                FakeBluez {
+                    objects: objects.clone(),
+                    calls: calls.clone(),
+                    delay: Duration::from_millis(200),
+                    in_call: Some(in_call.clone()),
+                },
+            )
+            .unwrap()
+            .name("org.bluez")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // While the initial GetManagedObjects awaits its 200 ms delay, flood > 200 RSSI and
+        // ManufacturerData signals (well above zbus's 64-message default queue).
+        let flood_server = server.clone();
+        let flood_notify = in_call.clone();
+        let flood = tokio::spawn(async move {
+            flood_notify.notified().await;
+            for i in 0..220i16 {
+                let mut changed: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+                changed.insert("RSSI", zbus::zvariant::Value::I16(-50 - (i % 30)));
+                changed.insert("ManufacturerData", zbus::zvariant::Value::U8((i & 0xff) as u8));
+                let _ = flood_server
+                    .emit_signal(
+                        Option::<zbus::names::BusName<'_>>::None,
+                        "/org/bluez/hci0/dev_AA",
+                        "org.freedesktop.DBus.Properties",
+                        "PropertiesChanged",
+                        &("org.bluez.Device1", changed, Vec::<&str>::new()),
+                    )
+                    .await;
+            }
+        });
+
+        let client = zbus::connection::Builder::address(address.as_str()).unwrap().build().await.unwrap();
+        let (mut tx, mut rx) = mpsc::channel(8);
+        let watch = tokio::spawn(async move {
+            watch_bluez_conn(client, &mut tx, Duration::from_secs(30), Duration::from_millis(50)).await
+        });
+
+        let initial = next_bt_state(&mut rx, Duration::from_secs(3)).await.expect("initial state");
+        flood.await.unwrap();
+        assert!(initial.has_adapter && initial.powered, "GetManagedObjects reply must not stall during RSSI flood");
+        assert_eq!(initial.devices.len(), 1);
+        assert_eq!(initial.devices[0].name, "Headset");
+        assert!(initial.devices[0].connected);
+
+        // Another burst of RSSI/ManufacturerData-only signals must not trigger an extra refresh.
+        let calls_before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        for i in 0..120i16 {
+            let mut changed: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+            changed.insert("RSSI", zbus::zvariant::Value::I16(-60 - (i % 10)));
+            changed.insert("ManufacturerData", zbus::zvariant::Value::U8((i & 0xff) as u8));
+            server
+                .emit_signal(
+                    Option::<zbus::names::BusName<'_>>::None,
+                    "/org/bluez/hci0/dev_AA",
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &("org.bluez.Device1", changed, Vec::<&str>::new()),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            next_bt_state(&mut rx, Duration::from_millis(200)).await.is_none(),
+            "RSSI/ManufacturerData noise must not trigger a refresh"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), calls_before);
+
+        // A relevant Connected change must trigger a refresh promptly.
+        *objects.lock().unwrap() = fake_bluez_objects("Headset", false);
+        let mut changed: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+        changed.insert("Connected", zbus::zvariant::Value::Bool(false));
+        server
+            .emit_signal(
+                Option::<zbus::names::BusName<'_>>::None,
+                "/org/bluez/hci0/dev_AA",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                &("org.bluez.Device1", changed, Vec::<&str>::new()),
+            )
+            .await
+            .unwrap();
+        let updated = next_bt_state(&mut rx, Duration::from_secs(2)).await.expect("updated state");
+        assert!(updated.has_adapter && !updated.devices[0].connected);
+        watch.abort();
+    }
+
+    /// When org.bluez leaves the bus without emitting InterfacesRemoved/Powered=false, the state
+    /// clears immediately (not after the 30 s safety poll), and refreshes immediately when it returns.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bluez_watch_clears_and_refreshes_on_name_owner_change() {
+        let Some((_bus, address)) = private_bus() else { return };
+        let server1 = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .serve_at(
+                "/",
+                FakeBluez {
+                    objects: std::sync::Arc::new(std::sync::Mutex::new(fake_bluez_objects("Headset", true))),
+                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    delay: Duration::ZERO,
+                    in_call: None,
+                },
+            )
+            .unwrap()
+            .name("org.bluez")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let client = zbus::connection::Builder::address(address.as_str()).unwrap().build().await.unwrap();
+        let (mut tx, mut rx) = mpsc::channel(8);
+        let watch = tokio::spawn(async move {
+            watch_bluez_conn(client, &mut tx, Duration::from_secs(30), Duration::from_millis(50)).await
+        });
+
+        let initial = next_bt_state(&mut rx, Duration::from_secs(2)).await.expect("initial state");
+        assert!(initial.has_adapter && initial.powered && initial.devices[0].connected);
+
+        // Stop bluetoothd abruptly without InterfacesRemoved or Powered=false.
+        server1.close().await.unwrap();
+        let cleared = next_bt_state(&mut rx, Duration::from_secs(2)).await.expect("cleared state");
+        assert!(!cleared.has_adapter && !cleared.powered && cleared.devices.is_empty());
+
+        // Start bluetoothd again: state refreshes immediately.
+        let _server2 = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .serve_at(
+                "/",
+                FakeBluez {
+                    objects: std::sync::Arc::new(std::sync::Mutex::new(fake_bluez_objects("Keyboard", true))),
+                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    delay: Duration::ZERO,
+                    in_call: None,
+                },
+            )
+            .unwrap()
+            .name("org.bluez")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let restored = next_bt_state(&mut rx, Duration::from_secs(2)).await.expect("restored state");
+        assert!(restored.has_adapter && restored.powered);
+        assert_eq!(restored.devices.len(), 1);
+        assert_eq!(restored.devices[0].name, "Keyboard");
+        watch.abort();
     }
 
     #[test]
