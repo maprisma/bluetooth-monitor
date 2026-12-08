@@ -3193,7 +3193,7 @@ dependencies = [
 
 [[package]]
 name = "maprisma-bluetooth-monitor"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures-util",
  "libcosmic",
