@@ -1,8 +1,16 @@
-pub static CLOSE_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+use std::sync::LazyLock;
+use tokio::sync::watch;
+
+static CLOSE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+pub fn subscribe_close() -> watch::Receiver<bool> {
+    CLOSE.subscribe()
+}
+
 pub struct WindowControl;
 #[zbus::interface(name = "io.github.ubruckhaus.BluetoothMonitor.Window")]
 impl WindowControl {
     fn close(&self) {
-        CLOSE_WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = CLOSE.send_replace(true);
     }
 }

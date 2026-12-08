@@ -19,7 +19,8 @@ use skin::{SKIN_KEY, SKINS, normalize_skin, skin_label, skin_style};
 // Device data comes from scripts/bluetooth-monitor.py (the same helper as the
 // GNOME extension and the Omarchy widget: HID++ over /dev/hidraw, UPower,
 // BlueZ), which takes JSON commands on stdin and streams JSON snapshots on
-// stdout. The Bluetooth page reads BlueZ's device list with busctl (read only);
+// stdout. The Bluetooth page reads BlueZ's device list over the system bus
+// with zbus (read only, signal-driven with a slow safety refresh);
 // every action that changes something runs one of the scripts/ helpers with a
 // fixed argv.
 
@@ -27,7 +28,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cosmic::app::{Core, Task};
 use cosmic::applet::cosmic_panel_config::PanelAnchor;
@@ -41,6 +42,7 @@ use cosmic::widget::{
     Id, autosize, button, column, container, divider, icon, mouse_area, row, scrollable, slider, space, text, toggler,
 };
 use cosmic::{Element, theme};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -120,7 +122,9 @@ static AUTOSIZE_ID: LazyLock<Id> = LazyLock::new(|| Id::new("bluetooth-monitor-a
 const RESTART_DELAY: Duration = Duration::from_secs(5); // before a helper that exited starts again
 const PENDING_TIMEOUT: Duration = Duration::from_secs(60); // pair + connect take up to 45 s
 const SCAN_SECONDS: u32 = 300; // bluetoothctl's own scan timeout (a backstop)
-const BLUEZ_POLL: Duration = Duration::from_secs(2); // the Bluetooth page's refresh
+const BLUEZ_SAFETY_POLL: Duration = Duration::from_secs(30); // slow safety refresh behind D-Bus signals
+const BLUEZ_DEBOUNCE: Duration = Duration::from_millis(150); // coalesce bursts of BlueZ signals
+const BLUEZ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_AVAILABLE: usize = 40; // devices found by a scan that are listed
 const POPUP_WIDTH: f32 = 440.0;
 const POPUP_MAX_HEIGHT: f32 = 760.0;
@@ -407,6 +411,15 @@ fn config_path() -> Option<PathBuf> {
     Some(base.join("maprisma-bluetooth-monitor/settings.json"))
 }
 
+/// Device, inode, size and modification time of settings.json; `None` while missing.
+type FileStamp = Option<(u64, u64, u64, SystemTime)>;
+
+fn config_stamp() -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(config_path()?).ok()?;
+    Some((meta.dev(), meta.ino(), meta.size(), meta.modified().ok()?))
+}
+
 impl Settings {
     fn load() -> Self {
         let Some(data) = config_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return Self::default() };
@@ -511,40 +524,64 @@ impl BtState {
     }
 }
 
-// busctl's JSON: {"type": …, "data": [{path: {interface: {property: {"type", "data"}}}}]}.
-fn parse_bluez(output: &str) -> BtState {
+fn zbool(props: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> bool {
+    matches!(props.get(key).map(|v| &**v), Some(zbus::zvariant::Value::Bool(true)))
+}
+
+fn zstr<'a>(props: &'a HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Option<&'a str> {
+    match props.get(key).map(|v| &**v) {
+        Some(zbus::zvariant::Value::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn zpercent(props: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Option<i64> {
+    let n = match props.get(key).map(|v| &**v)? {
+        zbus::zvariant::Value::U8(n) => i64::from(*n),
+        zbus::zvariant::Value::U16(n) => i64::from(*n),
+        zbus::zvariant::Value::U32(n) => i64::from(*n),
+        zbus::zvariant::Value::I16(n) => i64::from(*n),
+        zbus::zvariant::Value::I32(n) => i64::from(*n),
+        zbus::zvariant::Value::I64(n) => *n,
+        _ => return None,
+    };
+    (0..=100).contains(&n).then_some(n)
+}
+
+/// Converts BlueZ's `org.freedesktop.DBus.ObjectManager.GetManagedObjects` reply into [`BtState`].
+fn bt_state_from_objects(objects: &zbus::fdo::ManagedObjects) -> BtState {
     let mut state = BtState::default();
-    let Ok(v) = serde_json::from_str::<Value>(output) else { return state };
-    let Some(objects) = v.get("data").and_then(|d| d.get(0)).and_then(Value::as_object) else { return state };
-    let prop = |props: &Value, key: &str| props.get(key).and_then(|p| p.get("data")).cloned().unwrap_or(Value::Null);
+    let adapter_iface = zbus::names::InterfaceName::from_static_str_unchecked("org.bluez.Adapter1");
+    let device_iface = zbus::names::InterfaceName::from_static_str_unchecked("org.bluez.Device1");
+    let battery_iface = zbus::names::InterfaceName::from_static_str_unchecked("org.bluez.Battery1");
     // The default adapter: the first one (hci0), as GnomeBluetooth picks it.
-    let mut adapters: Vec<(&String, &Value)> = objects
+    let mut adapters: Vec<(&str, &HashMap<String, zbus::zvariant::OwnedValue>)> = objects
         .iter()
-        .filter_map(|(path, ifs)| ifs.get("org.bluez.Adapter1").map(|a| (path, a)))
+        .filter_map(|(path, ifs)| ifs.get(&adapter_iface).map(|a| (path.as_str(), a)))
         .collect();
     adapters.sort_by(|a, b| a.0.cmp(b.0));
     let Some((adapter_path, adapter)) = adapters.first() else { return state };
     state.has_adapter = true;
-    state.powered = prop(adapter, "Powered").as_bool() == Some(true);
+    state.powered = zbool(adapter, "Powered");
     let prefix = format!("{adapter_path}/");
     for (path, ifs) in objects {
-        let Some(dev) = ifs.get("org.bluez.Device1") else { continue };
-        if !path.starts_with(&prefix) {
+        let Some(dev) = ifs.get(&device_iface) else { continue };
+        if !path.as_str().starts_with(&prefix) {
             continue;
         }
-        let (alias, plain) = (prop(dev, "Alias"), prop(dev, "Name"));
-        let name = clean(alias.as_str().or_else(|| plain.as_str()).unwrap_or(""));
-        let yes = |key: &str| prop(dev, key).as_bool() == Some(true);
+        let name = clean(
+            zstr(dev, "Alias")
+                .filter(|s| !s.is_empty())
+                .or_else(|| zstr(dev, "Name"))
+                .unwrap_or(""),
+        );
         state.devices.push(BtRow {
-            address: prop(dev, "Address").as_str().unwrap_or("").to_string(),
+            address: zstr(dev, "Address").unwrap_or("").to_string(),
             name,
-            icon: prop(dev, "Icon").as_str().unwrap_or("").to_string(),
-            connected: yes("Connected"),
-            known: yes("Paired") || yes("Trusted") || yes("Bonded"),
-            battery: ifs
-                .get("org.bluez.Battery1")
-                .and_then(|b| prop(b, "Percentage").as_i64())
-                .filter(|p| (0..=100).contains(p)),
+            icon: zstr(dev, "Icon").unwrap_or("").to_string(),
+            connected: zbool(dev, "Connected"),
+            known: zbool(dev, "Paired") || zbool(dev, "Trusted") || zbool(dev, "Bonded"),
+            battery: ifs.get(&battery_iface).and_then(|b| zpercent(b, "Percentage")),
         });
         if state.devices.len() >= 500 {
             break;
@@ -553,16 +590,167 @@ fn parse_bluez(output: &str) -> BtState {
     state
 }
 
+fn relevant_bluez_change<'a>(
+    iface: &str,
+    changed: impl Iterator<Item = &'a str>,
+    invalidated: &[&'a str],
+) -> bool {
+    let interesting: &[&str] = match iface {
+        "org.bluez.Adapter1" => &["Powered"],
+        "org.bluez.Device1" => &["Address", "Alias", "Name", "Icon", "Connected", "Paired", "Trusted", "Bonded"],
+        "org.bluez.Battery1" => &["Percentage"],
+        _ => return false,
+    };
+    changed.chain(invalidated.iter().copied()).any(|k| interesting.contains(&k))
+}
+
+fn relevant_bluez_props(msg: &zbus::Message) -> bool {
+    let body = msg.body();
+    let Ok((iface, changed, invalidated)) = body
+        .deserialize::<(&str, HashMap<&str, zbus::zvariant::Value<'_>>, Vec<&str>)>()
+    else {
+        return false;
+    };
+    relevant_bluez_change(iface, changed.keys().copied(), &invalidated)
+}
+
+async fn read_bluez_from(om: &zbus::fdo::ObjectManagerProxy<'_>) -> Option<BtState> {
+    let objects = tokio::time::timeout(BLUEZ_TIMEOUT, om.get_managed_objects()).await.ok()?.ok()?;
+    Some(bt_state_from_objects(&objects))
+}
+
 async fn read_bluez() -> BtState {
-    let out = tokio::process::Command::new("busctl")
-        .args(["--system", "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(Duration::from_secs(5), out).await {
-        Ok(Ok(out)) if out.stdout.len() < 8 << 20 => parse_bluez(&String::from_utf8_lossy(&out.stdout)),
-        _ => BtState::default(),
+    let Ok(Ok(conn)) = tokio::time::timeout(BLUEZ_TIMEOUT, zbus::Connection::system()).await else {
+        return BtState::default();
+    };
+    let Ok(builder) = zbus::fdo::ObjectManagerProxy::builder(&conn)
+        .destination("org.bluez")
+        .and_then(|b| b.path("/"))
+    else {
+        return BtState::default();
+    };
+    let Ok(Ok(om)) = tokio::time::timeout(BLUEZ_TIMEOUT, builder.build()).await else {
+        return BtState::default();
+    };
+    read_bluez_from(&om).await.unwrap_or_default()
+}
+
+/// Watches BlueZ over the system bus (`InterfacesAdded`, `InterfacesRemoved`, relevant
+/// `PropertiesChanged` signals), with a slow safety refresh as a backstop.
+async fn watch_bluez(output: &mut mpsc::Sender<Message>) {
+    loop {
+        let conn = match tokio::time::timeout(BLUEZ_TIMEOUT, zbus::Connection::system()).await {
+            Ok(Ok(conn)) => conn,
+            _ => {
+                if output.send(Message::Bluez(BtState::default())).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(RESTART_DELAY).await;
+                continue;
+            }
+        };
+        let om = match zbus::fdo::ObjectManagerProxy::builder(&conn)
+            .destination("org.bluez")
+            .and_then(|b| b.path("/"))
+        {
+            Ok(builder) => match tokio::time::timeout(BLUEZ_TIMEOUT, builder.build()).await {
+                Ok(Ok(om)) => om,
+                _ => {
+                    if output.send(Message::Bluez(BtState::default())).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(RESTART_DELAY).await;
+                    continue;
+                }
+            },
+            Err(_) => {
+                tokio::time::sleep(RESTART_DELAY).await;
+                continue;
+            }
+        };
+        let added = om.receive_interfaces_added().await.ok();
+        let removed = om.receive_interfaces_removed().await.ok();
+        let props = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.bluez")
+            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+            .and_then(|b| b.member("PropertiesChanged"))
+            .and_then(|b| b.path_namespace("/org/bluez"))
+            .ok()
+            .map(|rule| zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(64)));
+        let props = match props {
+            Some(fut) => fut.await.ok(),
+            None => None,
+        };
+        let Some((mut added, mut removed, mut props)) = added.zip(removed).zip(props).map(|((a, r), p)| (a, r, p)) else {
+            // Signal setup failed: fall back to a slow periodic refresh on the open connection.
+            let state = read_bluez_from(&om).await.unwrap_or_default();
+            if output.send(Message::Bluez(state)).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(BLUEZ_SAFETY_POLL).await;
+            continue;
+        };
+        let state = read_bluez_from(&om).await.unwrap_or_default();
+        if output.send(Message::Bluez(state)).await.is_err() {
+            return;
+        }
+        let mut safety = Box::pin(tokio::time::sleep(BLUEZ_SAFETY_POLL));
+        let mut debounce: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        loop {
+            let do_refresh = tokio::select! {
+                _ = &mut safety => true,
+                _ = async {
+                    if let Some(d) = debounce.as_mut() {
+                        d.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => true,
+                sig = added.next() => {
+                    if sig.is_none() { break; }
+                    if debounce.is_none() {
+                        debounce = Some(Box::pin(tokio::time::sleep(BLUEZ_DEBOUNCE)));
+                    }
+                    false
+                }
+                sig = removed.next() => {
+                    if sig.is_none() { break; }
+                    if debounce.is_none() {
+                        debounce = Some(Box::pin(tokio::time::sleep(BLUEZ_DEBOUNCE)));
+                    }
+                    false
+                }
+                sig = props.next() => match sig {
+                    None => break,
+                    Some(Ok(msg)) => {
+                        if relevant_bluez_props(&msg) && debounce.is_none() {
+                            debounce = Some(Box::pin(tokio::time::sleep(BLUEZ_DEBOUNCE)));
+                        }
+                        false
+                    }
+                    Some(Err(_)) => false,
+                },
+            };
+            if do_refresh {
+                debounce = None;
+                safety.as_mut().reset(tokio::time::Instant::now() + BLUEZ_SAFETY_POLL);
+                match read_bluez_from(&om).await {
+                    Some(state) => {
+                        if output.send(Message::Bluez(state)).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => {
+                        if output.send(Message::Bluez(BtState::default())).await.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(RESTART_DELAY).await;
     }
 }
 
@@ -736,6 +924,7 @@ struct Monitor<const WINDOW_MODE: bool = false> {
     tracker: Option<RectangleTracker<u32>>,
     stats: Value,
     settings: Settings,
+    settings_stamp: FileStamp,
     helper: Option<UnboundedSender<String>>,
     page: Page,
     /// The settings page's open value list (Language, warnings, Corners).
@@ -795,7 +984,9 @@ fn esc_step(shown: bool, note: bool, confirm: bool, menus: bool, side_page: bool
 #[derive(Debug, Clone)]
 enum Message {
     LanguageTick,
-    WindowTick,
+    LookRefreshed(bool),
+    WindowClose,
+    SaveSize,
     Snapshot(Value),
     HelperStarted(UnboundedSender<String>),
     TogglePopup,
@@ -816,7 +1007,6 @@ enum Message {
     OtherDevices(bool),
     AllowAccess,
     AllowDone,
-    BtTick,
     Bluez(BtState),
     BtAction(&'static str, String),
     BtActionDone(String),
@@ -1706,6 +1896,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
             core,
             window_mode,
             settings: Settings::load(),
+            settings_stamp: config_stamp(),
             update: UpdateState::load(update_app),
             ..Default::default()
         };
@@ -1755,16 +1946,33 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subscriptions = vec![
-            cosmic::iced::time::every(Duration::from_secs(1)).map(|_| Message::LanguageTick),
-            Subscription::run_with("bluetooth-monitor-helper", |_| {
-                stream::channel(4, |mut output| async move {
-                    run_helper(&mut output).await;
-                })
-            }),
-        ];
+        let mut subscriptions = vec![Subscription::run_with("bluetooth-monitor-helper", |_| {
+            stream::channel(4, |mut output| async move {
+                run_helper(&mut output).await;
+            })
+        })];
+        // Poll settings (stamp-gated) and desktop look only while the window or popup is open.
+        if self.window_mode || self.popup.is_some() {
+            subscriptions.push(cosmic::iced::time::every(Duration::from_secs(1)).map(|_| Message::LanguageTick));
+        }
         if self.window_mode {
-            subscriptions.push(cosmic::iced::time::every(Duration::from_millis(200)).map(|_| Message::WindowTick));
+            subscriptions.push(Subscription::run_with("window-close", |_| {
+                stream::channel(1, |mut output: mpsc::Sender<Message>| async move {
+                    let mut rx = window_control::subscribe_close();
+                    loop {
+                        if *rx.borrow_and_update() {
+                            let _ = output.send(Message::WindowClose).await;
+                            break;
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }));
+            if self.resize.waiting() {
+                subscriptions.push(cosmic::iced::time::every(Duration::from_millis(100)).map(|_| Message::SaveSize));
+            }
         } else {
             subscriptions.push(rectangle_tracker_subscription(0).map(|update| Message::Rectangle(update.1)));
         }
@@ -1784,12 +1992,16 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
             }
             _ => None,
         }));
-        // The Bluetooth page: BlueZ's list every two seconds, and a scan while it is on
-        // screen. The scan is bluetoothctl's own discovery session: BlueZ ends it the
-        // moment the process exits, which happens as soon as this subscription goes
+        // The Bluetooth page: signal-driven BlueZ watch with a slow safety refresh, and a
+        // scan while it is on screen. The scan is bluetoothctl's own discovery session: BlueZ
+        // ends it the moment the process exits, which happens as soon as this subscription goes
         // (page left, popup closed, applet gone): an endless scan makes audio stutter.
         if ((self.window_mode || self.popup.is_some()) && self.page == Page::Bluetooth) || !self.pending.is_empty() {
-            subscriptions.push(cosmic::iced::time::every(BLUEZ_POLL).map(|_| Message::BtTick));
+            subscriptions.push(Subscription::run_with("bluetooth-monitor-bluez", |_| {
+                stream::channel(4, |mut output: mpsc::Sender<Message>| async move {
+                    watch_bluez(&mut output).await;
+                })
+            }));
         }
         if self.scanning() {
             subscriptions.push(Subscription::run_with("bluetooth-monitor-scan", |_| {
@@ -1804,35 +2016,49 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::LanguageTick => {
-                let settings = Settings::load();
-                // F12 and Corners changed in another interface (window, applet) take effect here too.
-                self.settings.screenshot_key = settings.screenshot_key;
-                let mut restyle = self.settings.corners != settings.corners || self.settings.skin != settings.skin;
-                if restyle {
-                    corners::set_current(&settings.corners);
-                    self.settings.corners = settings.corners.clone();
-                    self.settings.skin = settings.skin.clone();
-                }
-                // The desktop's colours and corners (Maprisma Theme can change them any time).
-                restyle |= look::refresh();
-                let restyle = if restyle { self.apply_window_theme() } else { Task::none() };
-                if self.settings.language != settings.language {
-                    self.settings = settings;
-                    i18n::set_language(&self.settings.language);
-                    if self.window_mode {
-                        use cosmic::ApplicationExt;
-                        self.set_header_title(tr("Maprisma Bluetooth Monitor").into());
-                        return Task::batch([restyle, self.set_window_title(tr("Maprisma Bluetooth Monitor").into(), self.core.main_window_id().unwrap())]);
+                // The desktop's colours and corners off the UI thread (Maprisma Theme can change them any time).
+                let mut tasks = vec![look::refresh_task(Message::LookRefreshed)];
+                let stamp = config_stamp();
+                if stamp != self.settings_stamp {
+                    self.settings_stamp = stamp;
+                    let settings = Settings::load();
+                    // F12 and Corners changed in another interface (window, applet) take effect here too.
+                    self.settings.screenshot_key = settings.screenshot_key;
+                    let restyle = self.settings.corners != settings.corners || self.settings.skin != settings.skin;
+                    if restyle {
+                        corners::set_current(&settings.corners);
+                        self.settings.corners = settings.corners.clone();
+                        self.settings.skin = settings.skin.clone();
+                        tasks.push(self.apply_window_theme());
+                    }
+                    if self.settings.language != settings.language {
+                        self.settings = settings;
+                        i18n::set_language(&self.settings.language);
+                        if self.window_mode {
+                            use cosmic::ApplicationExt;
+                            self.set_header_title(tr("Maprisma Bluetooth Monitor").into());
+                            tasks.push(self.set_window_title(
+                                tr("Maprisma Bluetooth Monitor").into(),
+                                self.core.main_window_id().unwrap(),
+                            ));
+                        }
                     }
                 }
-                return restyle;
+                return Task::batch(tasks);
             }
-            Message::WindowTick => {
-                if window_control::CLOSE_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.save_size(true);
-                    return cosmic::iced::exit();
+            Message::LookRefreshed(changed) => {
+                if changed {
+                    return self.apply_window_theme();
                 }
-                if self.resize.waiting() { self.save_size(false); }
+            }
+            Message::WindowClose => {
+                self.save_size(true);
+                return cosmic::iced::exit();
+            }
+            Message::SaveSize => {
+                if self.resize.waiting() {
+                    self.save_size(false);
+                }
             }
             Message::Snapshot(stats) => self.stats = stats,
             Message::HelperStarted(sender) => {
@@ -2019,9 +2245,6 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
             Message::AllowDone => {
                 self.allowing = false;
                 self.send(json!({"cmd": "refresh"}));
-            }
-            Message::BtTick => {
-                return Task::perform(read_bluez(), |state| cosmic::Action::App(Message::Bluez(state)));
             }
             Message::Bluez(state) => {
                 self.bt = state;
@@ -2461,25 +2684,115 @@ mod tests {
     }
 
     #[test]
-    fn bluez_listing() {
-        let out = r#"{"type":"a{oa{sa{sv}}}","data":[{
-            "/org/bluez/hci0":{"org.bluez.Adapter1":{"Powered":{"type":"b","data":true}}},
-            "/org/bluez/hci0/dev_AA":{"org.bluez.Device1":{"Address":{"type":"s","data":"AA:BB:CC:DD:EE:FF"},
-              "Alias":{"type":"s","data":"Headset"},"Icon":{"type":"s","data":"audio-headset"},
-              "Connected":{"type":"b","data":true},"Paired":{"type":"b","data":true}},
-              "org.bluez.Battery1":{"Percentage":{"type":"y","data":64}}},
-            "/org/bluez/hci0/dev_BB":{"org.bluez.Device1":{"Address":{"type":"s","data":"11:22:33:44:55:66"},
-              "Alias":{"type":"s","data":"11-22-33-44-55-66"},"Connected":{"type":"b","data":false}}}
-        }]}"#;
-        let state = parse_bluez(out);
+    fn bluez_listing_from_zbus_objects() {
+        use zbus::names::OwnedInterfaceName;
+        use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as ZValue};
+
+        let obj_path = |p: &str| OwnedObjectPath::try_from(p).unwrap();
+        let iface = |i: &str| OwnedInterfaceName::try_from(i).unwrap();
+        let props = |entries: Vec<(&str, OwnedValue)>| -> HashMap<String, OwnedValue> {
+            entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        };
+
+        let mut objects: zbus::fdo::ManagedObjects = HashMap::new();
+        // Second adapter hci1 (unpowered) and first adapter hci0 (powered): hci0 wins.
+        objects.insert(
+            obj_path("/org/bluez/hci1"),
+            HashMap::from([(
+                iface("org.bluez.Adapter1"),
+                props(vec![("Powered", OwnedValue::from(false))]),
+            )]),
+        );
+        objects.insert(
+            obj_path("/org/bluez/hci0"),
+            HashMap::from([(
+                iface("org.bluez.Adapter1"),
+                props(vec![("Powered", OwnedValue::from(true))]),
+            )]),
+        );
+        objects.insert(
+            obj_path("/org/bluez/hci0/dev_AA"),
+            HashMap::from([
+                (
+                    iface("org.bluez.Device1"),
+                    props(vec![
+                        ("Address", ZValue::from("AA:BB:CC:DD:EE:FF").try_to_owned().unwrap()),
+                        ("Alias", ZValue::from("Headset").try_to_owned().unwrap()),
+                        ("Icon", ZValue::from("audio-headset").try_to_owned().unwrap()),
+                        ("Connected", OwnedValue::from(true)),
+                        ("Paired", OwnedValue::from(true)),
+                    ]),
+                ),
+                (
+                    iface("org.bluez.Battery1"),
+                    props(vec![("Percentage", OwnedValue::from(64u8))]),
+                ),
+            ]),
+        );
+        objects.insert(
+            obj_path("/org/bluez/hci0/dev_BB"),
+            HashMap::from([(
+                iface("org.bluez.Device1"),
+                props(vec![
+                    ("Address", ZValue::from("11:22:33:44:55:66").try_to_owned().unwrap()),
+                    ("Alias", ZValue::from("11-22-33-44-55-66").try_to_owned().unwrap()),
+                    ("Connected", OwnedValue::from(false)),
+                ]),
+            )]),
+        );
+        // Device under hci1 is ignored because hci0 is the selected default adapter.
+        objects.insert(
+            obj_path("/org/bluez/hci1/dev_CC"),
+            HashMap::from([(
+                iface("org.bluez.Device1"),
+                props(vec![
+                    ("Address", ZValue::from("22:33:44:55:66:77").try_to_owned().unwrap()),
+                    ("Name", ZValue::from("Other Mouse").try_to_owned().unwrap()),
+                    ("Connected", OwnedValue::from(true)),
+                ]),
+            )]),
+        );
+        // Device falling back to Name when Alias is absent, with Trusted=true.
+        objects.insert(
+            obj_path("/org/bluez/hci0/dev_DD"),
+            HashMap::from([(
+                iface("org.bluez.Device1"),
+                props(vec![
+                    ("Address", ZValue::from("33:44:55:66:77:88").try_to_owned().unwrap()),
+                    ("Name", ZValue::from("Keyboard").try_to_owned().unwrap()),
+                    ("Icon", ZValue::from("input-keyboard").try_to_owned().unwrap()),
+                    ("Connected", OwnedValue::from(false)),
+                    ("Trusted", OwnedValue::from(true)),
+                ]),
+            )]),
+        );
+
+        let state = bt_state_from_objects(&objects);
         assert!(state.has_adapter && state.powered);
-        assert_eq!(state.devices.len(), 2);
+        assert_eq!(state.devices.len(), 3);
         let [(_, connected), (_, paired), (_, available)] = state.sections(true);
         assert_eq!(connected.len(), 1);
+        assert_eq!(connected[0].name, "Headset");
         assert_eq!(connected[0].battery, Some(64));
-        assert!(paired.is_empty());
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].name, "Keyboard");
         assert!(available.is_empty(), "an address as name is left out");
         assert_eq!(bluez_icon("audio-headset", true), "audio-headphones-symbolic");
+
+        // Empty objects -> no adapter.
+        let empty = bt_state_from_objects(&HashMap::new());
+        assert!(!empty.has_adapter && !empty.powered && empty.devices.is_empty());
+    }
+
+    #[test]
+    fn bluez_signal_filter_ignores_rssi_noise() {
+        assert!(!relevant_bluez_change("org.bluez.Device1", ["RSSI", "TxPower"].into_iter(), &[]));
+        assert!(!relevant_bluez_change("org.bluez.Adapter1", ["Discovering"].into_iter(), &[]));
+        assert!(!relevant_bluez_change("org.bluez.MediaControl1", ["Connected"].into_iter(), &[]));
+        assert!(relevant_bluez_change("org.bluez.Adapter1", ["Powered"].into_iter(), &[]));
+        assert!(relevant_bluez_change("org.bluez.Device1", ["Connected"].into_iter(), &[]));
+        assert!(relevant_bluez_change("org.bluez.Battery1", ["Percentage"].into_iter(), &[]));
+        assert!(relevant_bluez_change("org.bluez.Battery1", std::iter::empty(), &["Percentage"]));
     }
 
     #[test]
