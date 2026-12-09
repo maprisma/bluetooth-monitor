@@ -2,10 +2,8 @@ mod i18n;
 use i18n::{tr, trf};
 mod shared;
 mod window_control;
-mod skin;
-use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size};
+use maprisma_kit::{AppInfo, corners, look, shot, skin, update, update_ui, window_size};
 use shared::script_path;
-use skin::{SKIN_KEY, SKINS, normalize_skin, skin_label, skin_style};
 // Bluetooth Monitor for COSMIC: batteries and connections of wireless mice,
 // keyboards, trackpads, earphones and controllers in the panel. The icon is
 // the theme accent while every connected battery is fine, orange when one runs low and red
@@ -443,7 +441,7 @@ impl Settings {
             out.screenshot_key = b;
         }
         out.corners = corners::normalize(v.get("corners").and_then(Value::as_str).unwrap_or("")).to_string();
-        out.skin = normalize_skin(v.get(SKIN_KEY).and_then(Value::as_str).unwrap_or("")).to_string();
+        out.skin = skin::normalize(v.get(skin::KEY).and_then(Value::as_str).unwrap_or("")).to_string();
         out.hidden = list(&v, "hidden").iter().filter_map(Value::as_str).take(500).map(str::to_string).collect();
         out
     }
@@ -470,8 +468,8 @@ impl Settings {
         if self.corners != "desktop" {
             data["corners"] = json!(self.corners);
         }
-        if normalize_skin(&self.skin) != "native" {
-            data[SKIN_KEY] = json!(self.skin);
+        if skin::normalize(&self.skin) != "native" {
+            data[skin::KEY] = json!(self.skin);
         }
         data
     }
@@ -982,27 +980,14 @@ fn section<'a>(title: &str) -> Element<'a, Message> {
         .into()
 }
 
-fn with_alpha(mut color: Color, alpha: f32) -> Color {
-    color.a = alpha;
-    color
-}
-
-fn active_theme(skin: &str, corners_choice: &str) -> Option<cosmic::Theme> {
-    if let Some(style) = skin_style(skin) {
-        Some(look::theme_from(&style.palette(), Some(corners::radius(corners_choice, corners::desktop_radius()))))
-    } else {
-        corners::theme(corners_choice)
-    }
-}
-
 fn card_style(online: bool, skin: &str) -> theme::Container<'static> {
     let radius = corners::now().radius;
-    let skin = skin_style(skin);
+    let skin = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let mut color = Color::from(theme.cosmic().on_bg_color());
         color.a = if online { 0.07 } else { 0.03 };
         let (background, border_color, border_width) = match skin {
-            Some(style) => (with_alpha(style.bg_tint, 0.28), with_alpha(style.border_tint, 0.48), style.border_width),
+            Some(style) => (skin::alpha(style.bg_tint, 0.28), skin::alpha(style.border_tint, 0.48), style.border_width),
             None => (color, Color::TRANSPARENT, 0.0),
         };
         iced_container::Style {
@@ -1014,48 +999,13 @@ fn card_style(online: bool, skin: &str) -> theme::Container<'static> {
     })
 }
 
-fn pill_style(skin: &str) -> theme::Container<'static> {
-    // Settings › Corners: round, or square in Square.
-    let radius = corners::now().pill;
-    let skin = skin_style(skin);
-    theme::Container::custom(move |theme: &cosmic::Theme| {
-        let mut color = Color::from(theme.cosmic().on_bg_color());
-        color.a = 0.12;
-        let (background, border_color, border_width) = match skin {
-            Some(style) => (with_alpha(style.accent, 0.24), with_alpha(style.border_tint, 0.48), 1.0),
-            None => (color, Color::TRANSPARENT, 0.0),
-        };
-        iced_container::Style {
-            background: Some(Background::Color(background)),
-            border: Border { radius: radius.into(), color: border_color, width: border_width },
-            ..Default::default()
-        }
-    })
-}
-
-fn sub_card_style(skin: &str) -> theme::Container<'static> {
-    let style = skin_style(skin);
-    theme::Container::custom(move |theme: &cosmic::Theme| {
-        let base = Color::from(theme.cosmic().on_bg_color());
-        let (background, border) = match style {
-            Some(style) => (with_alpha(style.bg_tint, 0.22), with_alpha(style.border_tint, 0.40)),
-            None => (with_alpha(base, 0.04), with_alpha(base, 0.12)),
-        };
-        iced_container::Style {
-            background: Some(Background::Color(background)),
-            border: Border { radius: corners::now().small.into(), width: 1.0, color: border },
-            ..Default::default()
-        }
-    })
-}
-
 fn segmented_bar_style(skin: &str) -> theme::Container<'static> {
-    let style = skin_style(skin);
+    let style = skin::style(skin);
     theme::Container::custom(move |theme: &cosmic::Theme| {
         let base = Color::from(theme.cosmic().on_bg_color());
         let (background, border, width) = match style {
-            Some(style) => (with_alpha(style.bg_tint, 0.28), with_alpha(style.border_tint, 0.48), style.border_width),
-            None => (with_alpha(base, 0.06), with_alpha(base, 0.12), 1.0),
+            Some(style) => (skin::alpha(style.bg_tint, 0.28), skin::alpha(style.border_tint, 0.48), style.border_width),
+            None => (skin::alpha(base, 0.06), skin::alpha(base, 0.12), 1.0),
         };
         iced_container::Style {
             background: Some(Background::Color(background)),
@@ -1077,7 +1027,7 @@ fn choices<'a>(options: Vec<(Value, String)>, value: &Value, skin: &str, pick: i
         let b = if chosen { button::suggested(label) } else { button::standard(label) };
         line = line.push(b.on_press_maybe((!chosen).then(|| pick(v))));
     }
-    if skin_style(skin).is_some() {
+    if skin::style(skin).is_some() {
         container(line).padding(4).class(segmented_bar_style(skin)).into()
     } else {
         line.into()
@@ -1244,17 +1194,17 @@ fn off_thread<T: Send + 'static>(
 impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
     fn apply_window_theme(&self) -> Task<Message> {
         if !self.window_mode { return Task::none(); }
-        if skin_style(&self.settings.skin).is_none() {
+        if skin::style(&self.settings.skin).is_none() {
             return corners::set_app_theme(&self.settings.corners);
         }
         Task::batch([
-            cosmic::command::set_theme(active_theme(&self.settings.skin, &self.settings.corners).unwrap_or_else(cosmic::theme::system_preference)),
+            cosmic::command::set_theme(skin::theme(&self.settings.skin, &self.settings.corners).unwrap_or_else(cosmic::theme::system_preference)),
             cosmic::command::set_scaling_factor(look::text_scale()),
         ])
     }
 
     fn themed_window_content(&self) -> Element<'_, Message> {
-        match active_theme(&self.settings.skin, &self.settings.corners) {
+        match skin::theme(&self.settings.skin, &self.settings.corners) {
             Some(theme) => cosmic::iced::widget::themer(Some(theme), self.popup_content())
                 .background(look::window_background)
                 .text_color(|theme: &cosmic::Theme| theme.cosmic().on_bg_color().into())
@@ -1430,7 +1380,7 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
         if self.page == Page::Main
             && let Some(p) = self.lowest(&shown)
         {
-            words = words.push(container(text::caption(trf("Lowest battery {0}%", &[p.to_string()]))).padding([4, 8]).class(pill_style(&self.settings.skin)));
+            words = words.push(container(text::caption(trf("Lowest battery {0}%", &[p.to_string()]))).padding([4, 8]).class(skin::pill(&self.settings.skin)));
         }
         let mut head = row![tinted(APP_ICON, 32, None, if online > 0 { 1.0 } else { DIM }), container(words).width(Length::Fill)]
             .spacing(12)
@@ -1916,13 +1866,13 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
         page = page.push(setting_row(
             tr("App skin"),
             tr("Visual accent for cards and borders; Native keeps your desktop theme untouched."),
-            choice(SettingList::Skin, skin_label(&st.skin)),
+            choice(SettingList::Skin, skin::label(&st.skin, |s| tr(s).to_string())),
         ));
         if open == Some(SettingList::Skin) {
-            let entries: Vec<Element<Message>> = SKINS.into_iter().map(|name| {
-                let label = skin_label(name);
+            let entries: Vec<Element<Message>> = skin::SKINS.into_iter().map(|name| {
+                let label = skin::label(name, |s| tr(s).to_string());
                 let label = if st.skin == name { format!("✓ {label}") } else { label };
-                let content: Element<Message> = if let Some(style) = skin_style(name) {
+                let content: Element<Message> = if let Some(style) = skin::style(name) {
                     let accent = style.accent;
                     let swatch = container(space::horizontal().width(Length::Fixed(10.0)))
                         .width(Length::Fixed(10.0)).height(Length::Fixed(10.0))
@@ -2351,7 +2301,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
             }
             Message::Skin(choice) => {
                 self.open_list = None;
-                self.settings.skin = normalize_skin(&choice).to_string();
+                self.settings.skin = skin::normalize(&choice).to_string();
                 self.settings.save();
                 return self.apply_window_theme();
             }
@@ -2630,9 +2580,9 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
     fn view_window(&self, _id: window::Id) -> Element<'_, Message> {
         look::keep_fonts();
         if self.window_mode { return self.themed_window_content(); }
-        match active_theme(&self.settings.skin, &self.settings.corners) {
+        match skin::theme(&self.settings.skin, &self.settings.corners) {
             Some(theme) => {
-                let content: Element<Message> = if skin_style(&self.settings.skin).is_some() {
+                let content: Element<Message> = if skin::style(&self.settings.skin).is_some() {
                     let bg = Color::from(theme.cosmic().bg_color());
                     let fg = Color::from(theme.cosmic().on_bg_color());
                     container(self.popup_content())
@@ -2696,8 +2646,8 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
             save_error_template: tr("The screenshot could not be saved: {0}").to_string(),
             note_error_template: tr("The note could not be saved: {0}").to_string(),
         };
-        let style = if skin_style(&self.settings.skin).is_some() {
-            sub_card_style(&self.settings.skin)
+        let style = if skin::style(&self.settings.skin).is_some() {
+            skin::sub_card(&self.settings.skin)
         } else {
             theme::Container::Card
         };
@@ -2839,34 +2789,34 @@ mod tests {
     fn settings_skin_load_and_save() {
         let defaults = Settings::from_value(&json!({}));
         assert_eq!(defaults.skin, "native");
-        assert!(defaults.to_value().get(SKIN_KEY).is_none());
+        assert!(defaults.to_value().get(skin::KEY).is_none());
         for invalid in [json!(null), json!(4), json!("unknown"), json!("Native")] {
             assert_eq!(Settings::from_value(&json!({"skin": invalid})).skin, "native");
         }
-        for name in SKINS {
+        for name in skin::SKINS {
             let loaded = Settings::from_value(&json!({"skin": name, "corners": "square"}));
             assert_eq!(loaded.skin, name);
             assert_eq!(loaded.corners, "square");
             let saved = loaded.to_value();
-            if name == "native" { assert!(saved.get(SKIN_KEY).is_none()); }
-            else { assert_eq!(saved[SKIN_KEY], name); }
+            if name == "native" { assert!(saved.get(skin::KEY).is_none()); }
+            else { assert_eq!(saved[skin::KEY], name); }
             assert_eq!(saved["corners"], "square");
         }
         let mut settings = Settings::default();
         settings.skin = "bad value".into();
-        assert!(settings.to_value().get(SKIN_KEY).is_none());
+        assert!(settings.to_value().get(skin::KEY).is_none());
     }
 
     #[test]
     fn skin_theme_uses_palette_and_corners() {
-        for name in SKINS.into_iter().skip(1) {
-            let style = skin_style(name).unwrap();
-            let theme = active_theme(name, "square").unwrap();
+        for name in skin::SKINS.into_iter().skip(1) {
+            let style = skin::style(name).unwrap();
+            let theme = skin::theme(name, "square").unwrap();
             assert_eq!(theme.cosmic().corner_radii.radius_m, [0.0; 4]);
             assert!(theme.cosmic().is_dark);
             assert_eq!(style.palette().accent, Some(style.accent_rgb));
         }
-        assert_eq!(active_theme("native", "rounded").unwrap().cosmic().corner_radii.radius_m, [12.0; 4]);
+        assert_eq!(skin::theme("native", "rounded").unwrap().cosmic().corner_radii.radius_m, [12.0; 4]);
     }
 
     #[test]
