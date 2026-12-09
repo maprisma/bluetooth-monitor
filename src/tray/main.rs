@@ -6,7 +6,7 @@ mod model;
 mod shared;
 use model::Action;
 use shared::*;
-use maprisma_kit_tray::{Event, Look, MenuItem, Tray, watch::FileStamp, window::AppWindow};
+use maprisma_kit_tray::{Event, Kind, Look, MenuItem, Tray, watch::FileStamp, window::AppWindow};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -23,7 +23,19 @@ const BUS_NAME: &str = "io.github.ubruckhaus.CosmicMaprismaBluetoothMonitor.Tray
 fn menu_of(item: &model::Item) -> MenuItem {
     MenuItem::item(item.id, item.label.clone())
         .enabled(item.enabled)
+        .kind(if item.separator { Kind::Separator } else { Kind::Normal })
         .children(item.children.iter().map(menu_of).collect())
+}
+
+/// What a tray event does: left click toggles the window, middle click opens it, the menu
+/// runs its entry's action.
+fn action_of(event: Event) -> Option<Action> {
+    match event {
+        Event::Activate { .. } => Some(Action::Activate),
+        Event::SecondaryActivate { .. } => Some(Action::Open),
+        Event::Menu(id) => model::menu().activate(id),
+        _ => None, // scroll, menu opened/closed: nothing (as before)
+    }
 }
 
 fn look(tooltip: String, icon: &str) -> Look {
@@ -128,13 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             }
             Some(event) = events.recv() => {
-                let action = match event {
-                    Event::Activate { .. } => Some(Action::Activate),
-                    Event::SecondaryActivate { .. } => Some(Action::Open),
-                    Event::Menu(id) => model::menu().activate(id),
-                    _ => None,
-                };
-                match action {
+                match action_of(event) {
                     Some(Action::Language(index)) => {
                         let code = i18n::language_choices()[index].0.clone();
                         model::save_language(&code);
@@ -165,18 +171,38 @@ mod tests {
     fn the_shared_menu_mirrors_the_apps() {
         let ours = model::menu();
         let shown = menu_of(&ours);
-        assert_eq!(shown.children.len(), ours.children.len());
-        assert_eq!(shown.find(1).unwrap().label, ours.find(1).unwrap().label);
-        assert_eq!(shown.find(10).unwrap().label, ours.find(10).unwrap().label);
+        fn same(a: &MenuItem, b: &model::Item) {
+            assert_eq!((a.id, &a.label, a.enabled), (b.id, &b.label, b.enabled));
+            assert_eq!(a.kind == Kind::Separator, b.separator);
+            assert_eq!(a.children.len(), b.children.len());
+            a.children.iter().zip(&b.children).for_each(|(a, b)| same(a, b));
+        }
+        same(&shown, &ours);
+        for id in [1, 2, 3, 10] {
+            assert!(shown.find(id).unwrap().enabled);
+        }
+        assert_eq!(shown.find(2).unwrap().label, tr("Quit tray"));
+        assert_eq!(shown.find(3).unwrap().children.len(), i18n::language_choices().len());
         // Clicks map back to the app's actions.
-        assert_eq!(ours.activate(1), Some(Action::Open));
-        assert_eq!(ours.activate(2), Some(Action::Quit));
-        assert_eq!(ours.activate(10), Some(Action::Language(0)));
-        assert_eq!(ours.activate(99), None);
+        assert_eq!(action_of(Event::Menu(1)), Some(Action::Open));
+        assert_eq!(action_of(Event::Menu(2)), Some(Action::Quit));
+        assert_eq!(action_of(Event::Menu(10)), Some(Action::Language(0)));
+        assert_eq!(action_of(Event::Menu(3)), None);
+        assert_eq!(action_of(Event::Menu(99)), None);
+        assert_eq!(action_of(Event::Activate { x: 0, y: 0 }), Some(Action::Activate));
+        assert_eq!(action_of(Event::SecondaryActivate { x: 0, y: 0 }), Some(Action::Open));
+        assert_eq!(action_of(Event::Scroll { delta: 1, orientation: "vertical".into() }), None);
+        assert_eq!(action_of(Event::MenuOpened(0)), None);
+        assert_eq!(action_of(Event::MenuClosed(0)), None);
     }
     #[test]
     fn the_look_starts_with_the_hollow_icon() {
         let l = look("x".into(), ICON_OFF);
-        assert_eq!((l.icon_name.as_str(), l.tooltip_icon.as_str(), l.tooltip_body.as_str()), (ICON_OFF, ICON, "x"));
+        assert_eq!(
+            (l.id.as_str(), l.icon_name.as_str(), l.attention_icon_name.as_str(), l.tooltip_icon.as_str(), l.tooltip_body.as_str()),
+            ("maprisma-bluetooth-monitor", ICON_OFF, ICON, ICON, "x")
+        );
+        assert_eq!((l.title.clone(), l.tooltip_title.clone()), (tr("Maprisma Bluetooth Monitor").to_string(), tr("Maprisma Bluetooth Monitor").to_string()));
+        assert_eq!(l.status, maprisma_kit_tray::Status::Active);
     }
 }
