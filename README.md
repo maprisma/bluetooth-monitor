@@ -60,6 +60,12 @@ pill stays round, or square in *Square*. The panel icon and the KDE window's own
 corners. Stored as `"corners"` in `settings.json`; *Like the desktop* removes it again (files without these keys
 stay valid).
 
+## Windows
+
+A standalone, portable Windows (x64) desktop & system-tray build lives in `windows_app/` (Rust/`eframe` — no Python runtime required). It shares the 8-language translations, reads Windows Bluetooth battery levels and connection status (`DEVPKEY_Bluetooth_Battery` / `DEVPKEY_Device_IsConnected`), detects Bluetooth adapters and Logitech Unifying / Bolt / Lightspeed / Nano receivers, and includes configurable low/critical battery warnings and a quick link to Windows Bluetooth Settings.
+
+Download `Maprisma-Bluetooth-Monitor-Windows-x64.zip` from GitHub Releases, extract it, and run `Maprisma-Bluetooth-Monitor.exe`.
+
 ## Install
 
 Needs Rust (cargo), `python3`, `bluetoothctl`, `busctl`, `upower`, `rfkill` and, for the audio switch, `pactl`.
