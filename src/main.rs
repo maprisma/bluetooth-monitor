@@ -364,7 +364,7 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { language: "auto".into(), low_at: 25, critical_at: 10, other_devices: true, hidden: BTreeSet::new(), screenshot_key: true, corners: "desktop".into(), skin: "native".into() }
+        Self { language: "auto".into(), low_at: 25, critical_at: 10, other_devices: true, hidden: BTreeSet::new(), screenshot_key: true, corners: "desktop".into(), skin: skin::FOLLOW.into() }
     }
 }
 
@@ -441,7 +441,7 @@ impl Settings {
             out.screenshot_key = b;
         }
         out.corners = corners::normalize(v.get("corners").and_then(Value::as_str).unwrap_or("")).to_string();
-        out.skin = skin::normalize(v.get(skin::KEY).and_then(Value::as_str).unwrap_or("")).to_string();
+        out.skin = skin::normalize_app(v.get(skin::KEY).and_then(Value::as_str)).to_string();
         out.hidden = list(&v, "hidden").iter().filter_map(Value::as_str).take(500).map(str::to_string).collect();
         out
     }
@@ -468,7 +468,7 @@ impl Settings {
         if self.corners != "desktop" {
             data["corners"] = json!(self.corners);
         }
-        if skin::normalize(&self.skin) != "native" {
+        if skin::normalize_app(Some(&self.skin)) != skin::FOLLOW {
             data[skin::KEY] = json!(self.skin);
         }
         data
@@ -1072,6 +1072,7 @@ struct Monitor<const WINDOW_MODE: bool = false> {
     tracker: Option<RectangleTracker<u32>>,
     stats: Value,
     settings: Settings,
+    resolved_skin: String,
     settings_stamp: FileStamp,
     helper: Option<UnboundedSender<String>>,
     page: Page,
@@ -1194,17 +1195,17 @@ fn off_thread<T: Send + 'static>(
 impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
     fn apply_window_theme(&self) -> Task<Message> {
         if !self.window_mode { return Task::none(); }
-        if skin::style(&self.settings.skin).is_none() {
+        if skin::style(&self.resolved_skin).is_none() {
             return corners::set_app_theme(&self.settings.corners);
         }
         Task::batch([
-            cosmic::command::set_theme(skin::theme(&self.settings.skin, &self.settings.corners).unwrap_or_else(cosmic::theme::system_preference)),
+            cosmic::command::set_theme(skin::theme(&self.resolved_skin, &self.settings.corners).unwrap_or_else(cosmic::theme::system_preference)),
             cosmic::command::set_scaling_factor(look::text_scale()),
         ])
     }
 
     fn themed_window_content(&self) -> Element<'_, Message> {
-        match skin::theme(&self.settings.skin, &self.settings.corners) {
+        match skin::theme(&self.resolved_skin, &self.settings.corners) {
             Some(theme) => cosmic::iced::widget::themer(Some(theme), self.popup_content())
                 .background(look::window_background)
                 .text_color(|theme: &cosmic::Theme| theme.cosmic().on_bg_color().into())
@@ -1380,7 +1381,7 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
         if self.page == Page::Main
             && let Some(p) = self.lowest(&shown)
         {
-            words = words.push(container(text::caption(trf("Lowest battery {0}%", &[p.to_string()]))).padding([4, 8]).class(skin::pill(&self.settings.skin)));
+            words = words.push(container(text::caption(trf("Lowest battery {0}%", &[p.to_string()]))).padding([4, 8]).class(skin::pill(&self.resolved_skin)));
         }
         let mut head = row![tinted(APP_ICON, 32, None, if online > 0 { 1.0 } else { DIM }), container(words).width(Length::Fill)]
             .spacing(12)
@@ -1483,7 +1484,7 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
             .spacing(8),
         )
         .padding(12)
-        .class(card_style(true, &self.settings.skin))
+        .class(card_style(true, &self.resolved_skin))
         .into()
     }
 
@@ -1686,7 +1687,7 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
             card = card.push(divider::horizontal::light());
             card = card.push(self.device_settings(d));
         }
-        container(card).padding(8).width(Length::Fill).class(card_style(online, &self.settings.skin)).into()
+        container(card).padding(8).width(Length::Fill).class(card_style(online, &self.resolved_skin)).into()
     }
 
     fn slider_row<'a>(
@@ -1746,7 +1747,7 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
                     (json!("freespin"), tr("Free spin").into()),
                 ],
                 &mode,
-                &self.settings.skin,
+                &self.resolved_skin,
                 move |v| Message::Set(idc.clone(), "smartshift", v),
             ));
             if mode == json!("smartshift") {
@@ -1869,7 +1870,7 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
             choice(SettingList::Skin, skin::label(&st.skin, |s| tr(s).to_string())),
         ));
         if open == Some(SettingList::Skin) {
-            let entries: Vec<Element<Message>> = skin::SKINS.into_iter().map(|name| {
+            let entries: Vec<Element<Message>> = skin::APP_SKINS.into_iter().map(|name| {
                 let label = skin::label(name, |s| tr(s).to_string());
                 let label = if st.skin == name { format!("✓ {label}") } else { label };
                 let content: Element<Message> = if let Some(style) = skin::style(name) {
@@ -2040,10 +2041,13 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
         let mut core = core;
         look::solid(&mut core);
         let update_app = update_app_for(window_mode);
+        let settings = Settings::load();
+        let resolved_skin = skin::resolve_app_skin(Some(&settings.skin)).to_string();
         let mut app = Self {
             core,
             window_mode,
-            settings: Settings::load(),
+            settings,
+            resolved_skin,
             settings_stamp: config_stamp(),
             update: UpdateState::load(update_app),
             ..Default::default()
@@ -2172,11 +2176,13 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
                     let settings = Settings::load();
                     // F12 and Corners changed in another interface (window, applet) take effect here too.
                     self.settings.screenshot_key = settings.screenshot_key;
-                    let restyle = self.settings.corners != settings.corners || self.settings.skin != settings.skin;
+                    let resolved = skin::resolve_app_skin(Some(&settings.skin)).to_string();
+                    let restyle = self.settings.corners != settings.corners || self.resolved_skin != resolved;
+                    self.settings.skin = settings.skin.clone();
                     if restyle {
                         corners::set_current(&settings.corners);
                         self.settings.corners = settings.corners.clone();
-                        self.settings.skin = settings.skin.clone();
+                        self.resolved_skin = resolved;
                         tasks.push(self.apply_window_theme());
                     }
                     if self.settings.language != settings.language {
@@ -2195,7 +2201,12 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
                 return Task::batch(tasks);
             }
             Message::LookRefreshed(changed) => {
-                if changed {
+                let resolved = skin::resolve_app_skin(Some(&self.settings.skin)).to_string();
+                let skin_changed = resolved != self.resolved_skin;
+                if skin_changed {
+                    self.resolved_skin = resolved;
+                }
+                if changed || skin_changed {
                     return self.apply_window_theme();
                 }
             }
@@ -2301,7 +2312,8 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
             }
             Message::Skin(choice) => {
                 self.open_list = None;
-                self.settings.skin = skin::normalize(&choice).to_string();
+                self.settings.skin = skin::normalize_app(Some(&choice)).to_string();
+                self.resolved_skin = skin::resolve_app_skin(Some(&self.settings.skin)).to_string();
                 self.settings.save();
                 return self.apply_window_theme();
             }
@@ -2580,9 +2592,9 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
     fn view_window(&self, _id: window::Id) -> Element<'_, Message> {
         look::keep_fonts();
         if self.window_mode { return self.themed_window_content(); }
-        match skin::theme(&self.settings.skin, &self.settings.corners) {
+        match skin::theme(&self.resolved_skin, &self.settings.corners) {
             Some(theme) => {
-                let content: Element<Message> = if skin::style(&self.settings.skin).is_some() {
+                let content: Element<Message> = if skin::style(&self.resolved_skin).is_some() {
                     let bg = Color::from(theme.cosmic().bg_color());
                     let fg = Color::from(theme.cosmic().on_bg_color());
                     container(self.popup_content())
@@ -2646,8 +2658,8 @@ impl<const WINDOW_MODE: bool> Monitor<WINDOW_MODE> {
             save_error_template: tr("The screenshot could not be saved: {0}").to_string(),
             note_error_template: tr("The note could not be saved: {0}").to_string(),
         };
-        let style = if skin::style(&self.settings.skin).is_some() {
-            skin::sub_card(&self.settings.skin)
+        let style = if skin::style(&self.resolved_skin).is_some() {
+            skin::sub_card(&self.resolved_skin)
         } else {
             theme::Container::Card
         };
@@ -2788,22 +2800,27 @@ mod tests {
     #[test]
     fn settings_skin_load_and_save() {
         let defaults = Settings::from_value(&json!({}));
-        assert_eq!(defaults.skin, "native");
+        assert_eq!(defaults.skin, skin::FOLLOW);
         assert!(defaults.to_value().get(skin::KEY).is_none());
-        for invalid in [json!(null), json!(4), json!("unknown"), json!("Native")] {
+        for invalid in [json!(4), json!(null), json!("")] {
+            assert_eq!(Settings::from_value(&json!({"skin": invalid})).skin, skin::FOLLOW);
+        }
+        for invalid in [json!("unknown"), json!("Native")] {
             assert_eq!(Settings::from_value(&json!({"skin": invalid})).skin, "native");
         }
-        for name in skin::SKINS {
+        for name in skin::APP_SKINS {
             let loaded = Settings::from_value(&json!({"skin": name, "corners": "square"}));
             assert_eq!(loaded.skin, name);
             assert_eq!(loaded.corners, "square");
             let saved = loaded.to_value();
-            if name == "native" { assert!(saved.get(skin::KEY).is_none()); }
+            if name == skin::FOLLOW { assert!(saved.get(skin::KEY).is_none()); }
             else { assert_eq!(saved[skin::KEY], name); }
             assert_eq!(saved["corners"], "square");
         }
         let mut settings = Settings::default();
         settings.skin = "bad value".into();
+        assert_eq!(settings.to_value()[skin::KEY], "bad value");
+        settings.skin = skin::FOLLOW.into();
         assert!(settings.to_value().get(skin::KEY).is_none());
     }
 
