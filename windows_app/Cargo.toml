@@ -2,7 +2,7 @@
 
 [package]
 name = "maprisma-bluetooth-monitor-win"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 license = "MIT"
 description = "Windows desktop and system-tray monitor for wireless Bluetooth & dongle batteries and connections"
@@ -28,6 +28,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
