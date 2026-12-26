@@ -42,5 +42,10 @@
   "Cozy": "Acogedor",
   "Terminal": "Terminal",
   "Disco": "Disco",
-  "Zen": "Zen"
+  "Zen": "Zen",
+  "Permanent tray icon": "Icono permanente en la bandeja",
+  "Keep the app icon in the system tray when the window is closed.": "Mantener el icono de la aplicación en la bandeja del sistema al cerrar la ventana.",
+  "Autostart as tray icon": "Inicio automático como icono en la bandeja",
+  "Start silently in the system tray when signing in to Windows.": "Iniciar en segundo plano en la bandeja del sistema al iniciar sesión en Windows.",
+  "Could not update the tray setting.": "No se pudo actualizar la configuración de la bandeja."
 }

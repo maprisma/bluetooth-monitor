@@ -7,6 +7,9 @@ use crate::collector::{open_bluetooth_settings, CollectorCmd, CollectorHandle};
 use crate::i18n::{set_language, system_language_name, tr, trf, LANGUAGES};
 use crate::model::{Config, DeviceInfo, Snapshot, APP_VERSION};
 use crate::tray::{AppTray, TrayAction, TrayVisualState};
+use crate::tray_autostart::{has_run_entry, is_autostart_enabled, poll_show_requested, set_autostart_enabled};
+
+const RUN_VALUE: &str = "Maprisma Bluetooth Monitor";
 
 const BG: Color32 = Color32::from_rgb(17, 17, 19);
 const SURFACE: Color32 = Color32::from_rgb(24, 24, 28);
@@ -27,27 +30,50 @@ pub struct BtMonitorApp {
     show_settings: bool,
     show_hidden: bool,
     window_visible: bool,
+    hide_pending_frames: u8,
     allow_close: bool,
+    autostart_in_tray: bool,
+    tray_error: Option<String>,
 }
 
 impl BtMonitorApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        config: Config,
+        mut config: Config,
         shared: Arc<Mutex<Option<Snapshot>>>,
         collector: CollectorHandle,
+        start_in_tray: bool,
     ) -> Self {
         apply_visuals(&cc.egui_ctx);
         enable_dark_titlebar(cc);
+        let autostart_in_tray = is_autostart_enabled(RUN_VALUE);
+        if autostart_in_tray && !config.permanent_tray {
+            config.permanent_tray = true;
+            let _ = config.save();
+        }
+        let tray = if config.permanent_tray || start_in_tray {
+            AppTray::new()
+        } else {
+            None
+        };
+        let window_visible = !(start_in_tray && tray.is_some());
+        if !window_visible {
+            let _ = collector.tx.send(CollectorCmd::SetWindowVisible(false));
+        } else if start_in_tray {
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        }
         Self {
             config,
             shared,
             collector,
-            tray: AppTray::new(),
+            tray,
             show_settings: false,
             show_hidden: false,
-            window_visible: true,
+            window_visible,
+            hide_pending_frames: if window_visible { 0 } else { 2 },
             allow_close: false,
+            autostart_in_tray,
+            tray_error: None,
         }
     }
 
@@ -89,10 +115,14 @@ impl BtMonitorApp {
         for action in actions {
             match action {
                 TrayAction::ToggleWindow => {
+                    self.hide_pending_frames = 0;
                     self.window_visible = !self.window_visible;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(self.window_visible));
                     if self.window_visible {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                     }
                     let _ = self
                         .collector
@@ -145,7 +175,29 @@ impl BtMonitorApp {
 
 impl eframe::App for BtMonitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.tray.is_some()
+        if self.hide_pending_frames > 0 {
+            self.hide_pending_frames -= 1;
+            if !self.window_visible {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                if self.hide_pending_frames > 0 {
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if poll_show_requested() {
+            self.hide_pending_frames = 0;
+            self.window_visible = true;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            let _ = self.collector.tx.send(CollectorCmd::SetWindowVisible(true));
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.config.permanent_tray
+            && self.tray.is_some()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.window_visible = false;
@@ -167,7 +219,11 @@ impl eframe::App for BtMonitorApp {
                 self.draw_header(ui, snap.as_ref(), accent);
                 ui.add_space(12.0);
                 if self.show_settings {
-                    self.draw_settings(ui);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_settings(ui);
+                        });
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -548,6 +604,76 @@ impl BtMonitorApp {
                         }
                     }
                 });
+
+                ui.add_space(10.0);
+                let mut permanent_tray = self.config.permanent_tray;
+                if ui.checkbox(&mut permanent_tray, tr("Permanent tray icon")).changed() {
+                    self.tray_error = None;
+                    if permanent_tray {
+                        if self.tray.is_none() {
+                            self.tray = AppTray::new();
+                        }
+                        if self.tray.is_some() {
+                            self.config.permanent_tray = true;
+                            changed = true;
+                        } else {
+                            self.tray_error = Some(tr("Could not update the tray setting."));
+                        }
+                    } else {
+                        let clear_autostart = has_run_entry(RUN_VALUE);
+                        if clear_autostart && set_autostart_enabled(RUN_VALUE, false).is_err() {
+                            self.tray_error = Some(tr("Could not update the tray setting."));
+                        } else {
+                            self.autostart_in_tray = false;
+                            self.config.permanent_tray = false;
+                            self.tray = None;
+                            changed = true;
+                        }
+                    }
+                }
+                ui.label(
+                    RichText::new(tr("Keep the app icon in the system tray when the window is closed."))
+                        .color(TEXT_DIM)
+                        .size(11.0),
+                );
+
+                ui.add_space(6.0);
+                let mut autostart = self.autostart_in_tray;
+                if ui.checkbox(&mut autostart, tr("Autostart as tray icon")).changed() {
+                    self.tray_error = None;
+                    if autostart {
+                        if self.tray.is_none() {
+                            self.tray = AppTray::new();
+                        }
+                        if self.tray.is_none() {
+                            self.tray_error = Some(tr("Could not update the tray setting."));
+                        } else if set_autostart_enabled(RUN_VALUE, true).is_err() {
+                            if !self.config.permanent_tray {
+                                self.tray = None;
+                            }
+                            self.tray_error = Some(tr("Could not update the tray setting."));
+                        } else {
+                            self.autostart_in_tray = true;
+                            if !self.config.permanent_tray {
+                                self.config.permanent_tray = true;
+                                changed = true;
+                            }
+                        }
+                    } else if set_autostart_enabled(RUN_VALUE, false).is_err() {
+                        self.tray_error = Some(tr("Could not update the tray setting."));
+                    } else {
+                        self.autostart_in_tray = false;
+                    }
+                }
+                ui.label(
+                    RichText::new(tr("Start silently in the system tray when signing in to Windows."))
+                        .color(TEXT_DIM)
+                        .size(11.0),
+                );
+                if let Some(ref err) = self.tray_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(COL_CRIT).size(11.0));
+                }
             });
         if changed {
             self.config = self.config.clone().sanitized();

@@ -42,6 +42,10 @@ pub struct DeviceInfo {
     pub manufacturer: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -52,6 +56,8 @@ pub struct Config {
     pub skin: String,
     pub show_disconnected: bool,
     pub hidden_ids: HashSet<String>,
+    #[serde(default = "default_true")]
+    pub permanent_tray: bool,
 }
 
 impl Default for Config {
@@ -64,6 +70,7 @@ impl Default for Config {
             skin: "native".to_string(),
             show_disconnected: true,
             hidden_ids: HashSet::new(),
+            permanent_tray: true,
         }
     }
 }

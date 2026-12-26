@@ -4,6 +4,7 @@ mod collector;
 mod i18n;
 mod model;
 mod tray;
+mod tray_autostart;
 #[cfg(windows)]
 mod tray_theme;
 mod ui;
@@ -21,6 +22,10 @@ use crate::ui::BtMonitorApp;
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     tray_theme::follow_windows();
+    let start_in_tray = std::env::args().any(|a| a == "--tray");
+    if tray_autostart::activate_existing_instance("bluetooth-monitor", start_in_tray) {
+        return Ok(());
+    }
     let config = Config::load();
     set_language(&config.language);
 
@@ -29,6 +34,7 @@ fn main() -> eframe::Result<()> {
             .with_title("Maprisma Bluetooth Monitor")
             .with_inner_size([410.0, 620.0])
             .with_min_inner_size([340.0, 420.0])
+            .with_visible(!start_in_tray)
             .with_icon(Arc::new(IconData {
                 rgba: render_bt_rgba(TrayVisualState::Ok),
                 width: 32,
@@ -50,7 +56,13 @@ fn main() -> eframe::Result<()> {
                 shared,
                 Box::new(move || ctx.request_repaint()),
             );
-            Ok(Box::new(BtMonitorApp::new(cc, config, shared_for_app, collector)))
+            Ok(Box::new(BtMonitorApp::new(
+                cc,
+                config,
+                shared_for_app,
+                collector,
+                start_in_tray,
+            )))
         }),
     )
 }

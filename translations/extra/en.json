@@ -42,5 +42,10 @@
   "Cozy": "Cozy",
   "Terminal": "Terminal",
   "Disco": "Disco",
-  "Zen": "Zen"
+  "Zen": "Zen",
+  "Permanent tray icon": "Permanent tray icon",
+  "Keep the app icon in the system tray when the window is closed.": "Keep the app icon in the system tray when the window is closed.",
+  "Autostart as tray icon": "Autostart as tray icon",
+  "Start silently in the system tray when signing in to Windows.": "Start silently in the system tray when signing in to Windows.",
+  "Could not update the tray setting.": "Could not update the tray setting."
 }

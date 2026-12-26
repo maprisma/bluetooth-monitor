@@ -42,5 +42,10 @@
   "Cozy": "Gezellig",
   "Terminal": "Terminal",
   "Disco": "Disco",
-  "Zen": "Zen"
+  "Zen": "Zen",
+  "Permanent tray icon": "Permanent systeemvakpictogram",
+  "Keep the app icon in the system tray when the window is closed.": "Houd het app-pictogram in het systeemvak wanneer het venster wordt gesloten.",
+  "Autostart as tray icon": "Automatisch starten als systeemvakpictogram",
+  "Start silently in the system tray when signing in to Windows.": "Start stil in het systeemvak bij het aanmelden bij Windows.",
+  "Could not update the tray setting.": "Kan de systeemvakinstelling niet bijwerken."
 }
