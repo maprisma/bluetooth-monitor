@@ -180,6 +180,10 @@ fn toggle_window() {
 }
 
 fn main() -> cosmic::iced::Result {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--window") {
         let connection = zbus::blocking::connection::Builder::session().expect("session bus")
             .serve_at("/Window", window_control::WindowControl).expect("window control")
@@ -2490,7 +2494,7 @@ impl<const WINDOW_MODE: bool> cosmic::Application for Monitor<WINDOW_MODE> {
                 }
                 update_ui::UpdateMsg::UpdateViaSettings => {
                     self.update.menu_open = false;
-                    if let Err(err) = update::launch_settings_update(self.update_app().id) {
+                    if let Err(err) = update::launch_settings_update_for(self.update_app(), &self.update.status) {
                         self.update.progress = Some(update::Progress::Failed(err.to_string()));
                     }
                 }
